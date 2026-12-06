@@ -65,6 +65,7 @@ vllm/models/deepseek_v4/sparse_mla.py
 vllm/utils/deep_gemm.py
 vllm/utils/flashinfer.py
 vllm/v1/attention/backends/mla/sparse_swa.py
+vllm/v1/attention/ops/sm86_paged.py
 vllm/v1/attention/ops/triton_paged_mqa_logits_dsv4.py
 vllm/v1/attention/ops/triton_sparse_mla_dsv4.py
 vllm/v1/core/sched/scheduler.py

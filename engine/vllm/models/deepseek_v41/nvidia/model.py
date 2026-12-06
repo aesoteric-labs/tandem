@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import typing
 from collections.abc import Callable, Iterable
 from functools import partial
@@ -626,6 +627,18 @@ class DeepseekV4DecoderLayer(nn.Module):
 class DeepseekV4Model(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
+
+        if (
+            os.getenv("TANDEM_SM86_PAGED_INDEX", "0") == "1"
+            and torch.cuda.get_device_capability() == (8, 6)
+        ):
+            # V4.1 builds its own attention modules, bypassing the V4 constructor
+            # that ordinarily runs this once-per-worker, pre-capture parity gate.
+            from vllm.v1.attention.ops.triton_paged_mqa_logits_dsv4 import (
+                dsv4_paged_mqa_logits_self_test,
+            )
+
+            dsv4_paged_mqa_logits_self_test()
 
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config

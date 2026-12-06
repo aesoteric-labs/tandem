@@ -253,6 +253,18 @@ def paged_mqa_logits_dsv4_triton(
 
     No host synchronization, no data-dependent shapes.
     """
+    if (
+        os.getenv("TANDEM_SM86_FAST_PAGED", "0") == "1"
+        and q_values.is_cuda
+        and torch.cuda.get_device_capability(q_values.device) == (8, 6)
+    ):
+        from vllm.v1.attention.ops.sm86_paged import try_paged_logits
+
+        result = try_paged_logits(
+            q_values, kv_cache, weights, context_lens, block_tables, max_model_len
+        )
+        if result is not None:
+            return result
     assert q_values.dtype == torch.float8_e4m3fn, q_values.dtype
     assert kv_cache.dtype == torch.uint8, kv_cache.dtype
     bsz, next_n, H, D = q_values.shape
