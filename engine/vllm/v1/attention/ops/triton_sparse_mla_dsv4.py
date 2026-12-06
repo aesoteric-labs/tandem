@@ -840,10 +840,10 @@ def triton_sparse_mla_dsv4(
     # measured with both native cache page sizes on the RTX A6000.
     fast_decode = (
         _SM86_FAST_DECODE
-        and num_tokens in (4, 12, 16)
+        and num_tokens in (4, 12, 16, 24, 32)
         and pbs_main == 32
         and (idx_main.shape[-1] == 128
-             or (num_tokens == 12 and idx_main.shape[-1] == 192 and not has_extra))
+             or (num_tokens in (12, 24) and idx_main.shape[-1] == 192 and not has_extra))
         and (not has_extra or (idx_extra.shape[-1] == 512 and pbs_extra in (64, 128)))
     )
     fast_packed = (((_SM86_FAST_PREFILL and num_tokens >= 64) or fast_decode)
