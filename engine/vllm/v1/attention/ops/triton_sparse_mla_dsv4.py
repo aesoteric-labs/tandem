@@ -98,6 +98,7 @@ _IS_INTERPRET = os.getenv("TRITON_INTERPRET", "0") == "1"
 # (measured 295 KiB via AOT compile), so this also halves BLOCK_N to 16 --
 # twice as many N-loop iterations on top of the slower arithmetic. Measure
 # throughput, not just quality.
+_SM86_FAST_PREFILL = os.getenv("TANDEM_SM86_FAST_MLA","0") == "1"
 _MLA_DOT_FP32 = os.getenv("VLLM_DSV4_MLA_DOT_FP32", "0") == "1"
 
 
@@ -132,9 +133,32 @@ def _dsv4_gather_k(
     D: tl.constexpr,
     D_NOPE: tl.constexpr,
     QUANT_TILE: tl.constexpr,
+    FAST_PACKED: tl.constexpr,
 ):
     """Gather a [BLOCK_N, D] fp32 K/V tile from a paged DSv4 cache."""
-    if IS_PACKED:
+    if FAST_PACKED and IS_PACKED:
+        # Native DSv4 packed page layout. BF16 RoPE starts at an even byte.
+        page = idx // pbs
+        tok = idx - page * pbs
+        page_base = page * page_stride
+        base = page_base + tok * 576
+        is_nope = d_offs < D_NOPE
+        payload = tl.load(kv_ptr + base[:, None] + d_offs[None, :],
+                          mask=valid[:, None] & is_nope[None, :], other=0).to(tl.uint16)
+        # Reinterpret E4M3FN as a half with exponent bias 15; a factor of
+        # 256 restores its bias 7. The half subnormals map exactly too.
+        half_bits = ((payload & 0x7f) << 7) | ((payload & 0x80) << 8)
+        nope = half_bits.to(tl.float16, bitcast=True).to(tl.float32) * 256.0
+        scales = tl.load(kv_ptr + page_base[:, None] + pbs * 576 + tok[:, None] * 8
+                         + tl.arange(0, 8)[None, :], mask=valid[:, None], other=127)
+        scales = tl.exp2(scales.to(tl.float32) - 127.0)
+        scales = tl.reshape(tl.broadcast_to(scales[:, :, None], (idx.shape[0], 8, 64)),
+                            (idx.shape[0], D))
+        rope_ptr = (kv_ptr + base + D_NOPE).to(tl.pointer_type(tl.bfloat16))
+        rope = tl.load(rope_ptr[:, None] + d_offs[None, :] - D_NOPE,
+                       mask=valid[:, None] & ~is_nope[None, :], other=0)
+        return tl.where(is_nope[None, :], nope * scales, rope.to(tl.float32))
+    elif IS_PACKED:
         page = idx // pbs
         tok = idx - page * pbs
         page_base = page * page_stride
@@ -224,6 +248,7 @@ def _sparse_mla_dsv4_kernel(
     QUANT_TILE: tl.constexpr,
     DOT_BF16: tl.constexpr,
     NSPLIT: tl.constexpr,
+    FAST_PACKED: tl.constexpr,
 ):
     # NSPLIT > 1 (split-KV, decode): program_id(2) takes index chunk sp of
     # each segment ([sp * chunk, (sp + 1) * chunk)) and stores its
@@ -266,7 +291,7 @@ def _sparse_mla_dsv4_kernel(
         valid = in_len & (idx >= 0)
         idx0 = tl.where(valid, idx, 0).to(tl.int64)
         k = _dsv4_gather_k(kv_ptr, idx0, valid, pbs, page_stride, d_offs,
-                           IS_PACKED, D, D_NOPE, QUANT_TILE)
+                           IS_PACKED, D, D_NOPE, QUANT_TILE, FAST_PACKED)
         if DOT_BF16:
             k = k.to(tl.bfloat16)
             s = tl.dot(q, tl.trans(k)) * qk_scale
@@ -302,7 +327,7 @@ def _sparse_mla_dsv4_kernel(
             idx0 = tl.where(valid, idx, 0).to(tl.int64)
             k = _dsv4_gather_k(extra_kv_ptr, idx0, valid, extra_pbs,
                                extra_page_stride, d_offs,
-                               EXTRA_IS_PACKED, D, D_NOPE, QUANT_TILE)
+                               EXTRA_IS_PACKED, D, D_NOPE, QUANT_TILE, FAST_PACKED)
             if DOT_BF16:
                 k = k.to(tl.bfloat16)
                 s = tl.dot(q, tl.trans(k)) * qk_scale
@@ -810,6 +835,12 @@ def triton_sparse_mla_dsv4(
         sinks is not None,
     )
 
+    fast_packed = (_SM86_FAST_PREFILL and not _IS_INTERPRET and not _MLA_DOT_FP32
+                   and num_tokens >= 64 and num_heads == 32 and packed_main
+                   and page_stride_main % 2 == 0 and kv_main.storage_offset() % 2 == 0
+                   and (not has_extra or (packed_extra and page_stride_extra % 2 == 0
+                                          and kv_extra.storage_offset() % 2 == 0))
+                   and torch.cuda.get_device_capability(query_flat.device) == (8, 6))
     block_h = 16
     block_n = 16 if _MLA_DOT_FP32 else 32
     hblocks = triton.cdiv(num_heads, block_h)
@@ -879,6 +910,7 @@ def triton_sparse_mla_dsv4(
             # init-time self-test validates whichever path is shipped.
             DOT_BF16=not _IS_INTERPRET and not _MLA_DOT_FP32,
             NSPLIT=nsplit,
+            FAST_PACKED=fast_packed,
             num_warps=4,
             num_stages=1,
         )
