@@ -847,6 +847,12 @@ def fp8_fp4_mqa_logits(
 
     """
     if _use_torch_fallback():
+        if os.getenv("TANDEM_SM86_PREFILL_INDEX") == "1":
+            from vllm.v1.attention.ops.sm86_prefill import prefill_scores
+
+            scores = prefill_scores(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke)
+            if scores is not None:
+                return scores
         return _torch_fp8_mqa_logits(q, kv, weights, cu_seqlen_ks,
                                       cu_seqlen_ke, clean_logits)
     _lazy_init()
