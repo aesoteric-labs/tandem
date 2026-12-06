@@ -98,6 +98,7 @@ _IS_INTERPRET = os.getenv("TRITON_INTERPRET", "0") == "1"
 # (measured 295 KiB via AOT compile), so this also halves BLOCK_N to 16 --
 # twice as many N-loop iterations on top of the slower arithmetic. Measure
 # throughput, not just quality.
+_SM86_FAST_DECODE = os.getenv("TANDEM_SM86_FAST_MLA_DECODE", "0") == "1"
 _SM86_FAST_PREFILL = os.getenv("TANDEM_SM86_FAST_MLA","0") == "1"
 _MLA_DOT_FP32 = os.getenv("VLLM_DSV4_MLA_DOT_FP32", "0") == "1"
 
@@ -835,8 +836,19 @@ def triton_sparse_mla_dsv4(
         sinks is not None,
     )
 
-    fast_packed = (_SM86_FAST_PREFILL and not _IS_INTERPRET and not _MLA_DOT_FP32
-                   and num_tokens >= 64 and num_heads == 32 and packed_main
+    # Restrict small-row dispatch to the captured DSpark graph geometries
+    # measured with both native cache page sizes on the RTX A6000.
+    fast_decode = (
+        _SM86_FAST_DECODE
+        and num_tokens in (4, 12, 16)
+        and pbs_main == 32
+        and (idx_main.shape[-1] == 128
+             or (num_tokens == 12 and idx_main.shape[-1] == 192 and not has_extra))
+        and (not has_extra or (idx_extra.shape[-1] == 512 and pbs_extra in (64, 128)))
+    )
+    fast_packed = (((_SM86_FAST_PREFILL and num_tokens >= 64) or fast_decode)
+                   and not _IS_INTERPRET and not _MLA_DOT_FP32
+                   and num_heads == 32 and packed_main
                    and page_stride_main % 2 == 0 and kv_main.storage_offset() % 2 == 0
                    and (not has_extra or (packed_extra and page_stride_extra % 2 == 0
                                           and kv_extra.storage_offset() % 2 == 0))
