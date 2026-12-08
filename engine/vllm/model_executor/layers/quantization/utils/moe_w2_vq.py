@@ -271,7 +271,7 @@ _VQ_CFG_ENV = os.getenv("VLLM_MOE_W2_VQ_CFG")
 def _vq_cfg(cap):
     if _VQ_CFG_ENV:
         return tuple(int(x) for x in _VQ_CFG_ENV.split(","))
-    return (1, 4, 1, 4) if cap[0] == 12 else moe_w2_mma._CFG
+    return (1, 4, 1, 4) if cap[0] in (8, 9, 10, 12) else moe_w2_mma._CFG
 
 
 def make_launchers(ks, P=512, cfg=None, tiers=("vq", "vqmc4"),

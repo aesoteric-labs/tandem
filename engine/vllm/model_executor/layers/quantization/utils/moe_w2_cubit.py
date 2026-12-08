@@ -5147,7 +5147,7 @@ def _moe_w2_forward_timed(
         from vllm.model_executor.layers.quantization.utils import (
             moe_w2_cpu, moe_w2_helper)
         hsplit = moe_w2_cpu.helper_split(layer_key, T)
-    fused_prep = _FUSED_PREP and not prefill and not hsplit
+    fused_prep = _FUSED_PREP and not prefill
     prep_done = False      # seen marks + route_log already written
     dsort = (fused_prep and _DECODE_SORT
              and topk_ids.numel() <= _DECODE_SORT_MAX)
@@ -5162,12 +5162,26 @@ def _moe_w2_forward_timed(
         full_w, full_ids, ep_map = moe_w2_ep.remap(
             layer_key, topk_weights, topk_ids, st["E"])
         h_own, h_fb = moe_w2_cpu.helper_own(layer_key)
-        topk_weights, h_ids, _h_map = moe_w2_helper.remap(
-            h_own, h_fb, full_w, full_ids)
         emap = torch.where(h_own == 0, ep_map, torch.full_like(ep_map, -1))
-        sorted_ids, expert_blocks, num_post = moe_align_block_size(
-            topk_ids, mblock, st["E"], expert_map=emap,
-            ignore_invalid_experts=True)
+        if fused_prep:
+            h_w = torch.empty_like(topk_weights)
+            h_ids = torch.empty_like(topk_ids)
+            if dsort:
+                (sorted_ids, expert_blocks, num_post, prep_done,
+                 inv_pre) = _decode_sort(layer_key, topk_ids, topk_weights,
+                                         h_ids, h_w, emap, h_fb, st["E"],
+                                         mblock)
+            else:
+                prep_done = _route_prep(layer_key, topk_ids, topk_weights,
+                                        h_ids, h_w, emap, h_fb, st["E"])
+            topk_weights = h_w
+        else:
+            topk_weights, h_ids, _h_map = moe_w2_helper.remap(
+                h_own, h_fb, full_w, full_ids)
+        if inv_pre is None:
+            sorted_ids, expert_blocks, num_post = moe_align_block_size(
+                topk_ids, mblock, st["E"], expert_map=emap,
+                ignore_invalid_experts=True)
         topk_ids = h_ids
     elif moe_w2_ep.active():
         # own experts only: other ranks' routes are dropped from the GEMMs
@@ -5198,11 +5212,27 @@ def _moe_w2_forward_timed(
         # helper alt split: the helper's experts leave the main GPU's GEMMs,
         # seen marks and fetches; moe_w2_cpu.request gets the full routing
         h_own, h_fb = moe_w2_cpu.helper_own(layer_key)
-        topk_weights, h_ids, h_map = moe_w2_helper.remap(
-            h_own, h_fb, topk_weights, topk_ids)
-        sorted_ids, expert_blocks, num_post = moe_align_block_size(
-            topk_ids, mblock, st["E"], expert_map=h_map,
-            ignore_invalid_experts=True)
+        if fused_prep:
+            ar = torch.arange(st["E"], dtype=torch.int32, device=dev)
+            h_map = torch.where(h_own == 0, ar, torch.full_like(ar, -1))
+            h_w = torch.empty_like(topk_weights)
+            h_ids = torch.empty_like(topk_ids)
+            if dsort:
+                (sorted_ids, expert_blocks, num_post, prep_done,
+                 inv_pre) = _decode_sort(layer_key, topk_ids, topk_weights,
+                                         h_ids, h_w, h_map, h_fb, st["E"],
+                                         mblock)
+            else:
+                prep_done = _route_prep(layer_key, topk_ids, topk_weights,
+                                        h_ids, h_w, h_map, h_fb, st["E"])
+            topk_weights = h_w
+        else:
+            topk_weights, h_ids, h_map = moe_w2_helper.remap(
+                h_own, h_fb, topk_weights, topk_ids)
+        if inv_pre is None:
+            sorted_ids, expert_blocks, num_post = moe_align_block_size(
+                topk_ids, mblock, st["E"], expert_map=h_map,
+                ignore_invalid_experts=True)
         topk_ids = h_ids
     elif dsort:
         (sorted_ids, expert_blocks, num_post, prep_done,
@@ -5849,7 +5879,8 @@ def _decode_sort(layer_key, ids, w, ids_out, w_out, emap, fb, n_exp, block):
         moe_w2_delta, moe_w2_looka)
     btier = moe_w2_delta._BASE_TIER
     fold = (_LAYERS[layer_key].get("base", False) and btier is not None
-            and not moe_w2_delta._COUNT and not moe_w2_looka.enabled()
+            and not moe_w2_delta._COUNT
+            and not (moe_w2_looka.enabled() and moe_w2_looka.wants_route_log())
             and btier.seen.dtype == torch.uint8)
     tier = moe_w2_delta._TIER if fold else None
     if fold and tier is not None and tier.seen.dtype != torch.uint8:
@@ -5892,7 +5923,8 @@ def _route_prep(layer_key, ids, w, ids_out, w_out, emap, fb, n_exp) -> bool:
         moe_w2_delta, moe_w2_looka)
     btier = moe_w2_delta._BASE_TIER
     fold = (_LAYERS[layer_key].get("base", False) and btier is not None
-            and not moe_w2_delta._COUNT and not moe_w2_looka.enabled()
+            and not moe_w2_delta._COUNT
+            and not (moe_w2_looka.enabled() and moe_w2_looka.wants_route_log())
             and btier.seen.dtype == torch.uint8)
     tier = moe_w2_delta._TIER if fold else None
     if fold and tier is not None and tier.seen.dtype != torch.uint8:

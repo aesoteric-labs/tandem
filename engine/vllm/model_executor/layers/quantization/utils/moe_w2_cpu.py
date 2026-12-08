@@ -72,7 +72,7 @@ _SPLIT = _PCIE > 0 or _FRAC > 0 or _FULL
 #            (inline predictor PF4: 84.2), KL 0.0095 unchanged.
 # Bench (epyc, 60 threads, 17.9 MiB experts): 2/3-expert jobs 160/216 ->
 # 61/77 us when predicted right.
-_PF_MODE = os.getenv("VLLM_MOE_W2_CPU_PF", "0") if _FULL else "0"
+_PF_MODE = os.getenv("VLLM_MOE_W2_CPU_PF", "0")
 _PF = _PF_MODE in ("1", "slice")
 
 
@@ -262,11 +262,12 @@ def _lk_scores(x_ptr, w_ptr, b_ptr, out_ptr, T, H, E, sx, sw,
 
 
 @triton.jit
-def _lk_post(sc_ptr, T, E, res_ptr, hids_addr, hhdr_addr, hseq_ptr,
-             K: tl.constexpr, BE: tl.constexpr, RES: tl.constexpr):
+def _lk_post(sc_ptr, T, E, res_ptr, res2_ptr, hown_ptr, hids_addr, hhdr_addr,
+             hseq_ptr, K: tl.constexpr, BE: tl.constexpr, RES: tl.constexpr,
+             RES2: tl.constexpr, HOWN: tl.constexpr):
     """Part 2 (one program): top-K of each row (ties -> lowest index, like
-    the torch path closely enough for a hint), GPU-resident experts posted
-    as -1, ids [T, K] to the hint block, then the seq bump (as _hint_kernel)."""
+    the torch path closely enough for a hint), GPU-resident and helper-owned
+    experts posted as -1, ids [T, K] to the hint block, then the seq bump."""
     hi = hids_addr.to(tl.pointer_type(tl.int32))
     e = tl.arange(0, BE)
     for t in range(0, T):
@@ -277,7 +278,13 @@ def _lk_post(sc_ptr, T, E, res_ptr, hids_addr, hhdr_addr, hseq_ptr,
             out = idx
             if RES:
                 r = tl.load(res_ptr + idx)
-                out = tl.where(r >= 0, -1, idx)
+                out = tl.where(r >= 0, -1, out)
+            if RES2:
+                r2 = tl.load(res2_ptr + idx)
+                out = tl.where(r2 >= 0, -1, out)
+            if HOWN:
+                ho = tl.load(hown_ptr + idx)
+                out = tl.where(ho != 0, -1, out)
             tl.store(hi + t * K + j, out)
             v = tl.where(e == idx, float("-inf"), v)
     tl.debug_barrier()
@@ -319,18 +326,26 @@ def hint_predict(layer_key: int, x: torch.Tensor, w: torch.Tensor, b,
     if _lk_buf is None or _lk_buf.shape[1] != E or _lk_buf.device != x.device:
         _lk_buf = torch.empty((8, E), dtype=torch.float32, device=x.device)
     from vllm.model_executor.layers.quantization.utils import moe_w2_delta
-    t = moe_w2_delta._TIER
-    res = t.slot_table[layer_key] if t is not None else None
+    if _FULL:
+        t = moe_w2_delta._TIER
+        res = t.slot_table[layer_key] if t is not None else None
+        res2 = None
+    else:
+        bt = moe_w2_delta._BASE_TIER
+        ft = moe_w2_delta._TIER
+        res = bt.slot_table[layer_key] if bt is not None else None
+        res2 = ft.slot_table[layer_key] if ft is not None else None
+    hown = _S.g_snap[i] if (_S.g_eng and _S.g_snap is not None) else None
     global _lk_side, _lk_pend
     if _LK_SIDE:
         if _lk_side is None:
             _lk_side = torch.cuda.Stream(device=x.device)
         _lk_side.wait_stream(torch.cuda.current_stream(x.device))
         with torch.cuda.stream(_lk_side):
-            _lk_launch(x, w, b, T, H, E, res, i, scoring, k)
+            _lk_launch(x, w, b, T, H, E, res, res2, hown, i, scoring, k)
         _lk_pend = True
     else:
-        _lk_launch(x, w, b, T, H, E, res, i, scoring, k)
+        _lk_launch(x, w, b, T, H, E, res, res2, hown, i, scoring, k)
     return True
 
 
@@ -343,7 +358,7 @@ def hint_join() -> None:
         _lk_pend = False
 
 
-def _lk_launch(x, w, b, T, H, E, res, i, scoring, k) -> None:
+def _lk_launch(x, w, b, T, H, E, res, res2, hown, i, scoring, k) -> None:
     # one expert per program, a [T, 512] x tile (T-sized: an 8-row tile with
     # 8 experts a program ran 71 us; this 5.6 us + 2.4 us post vs ~23 us torch)
     _lk_scores[(E,)](
@@ -352,9 +367,11 @@ def _lk_launch(x, w, b, T, H, E, res, i, scoring, k) -> None:
         HAS_B=b is not None, BT=triton.next_power_of_2(T), BN=1, BK=512,
         num_warps=1)
     _lk_post[(1,)](_lk_buf, T, E, res if res is not None else _S.hseq,
+                   res2 if res2 is not None else _S.hseq,
+                   hown if hown is not None else _S.hseq,
                    _S.hids[i].data_ptr(), _S.hhdr[i].data_ptr(), _S.hseq,
                    K=k, BE=triton.next_power_of_2(E), RES=res is not None,
-                   num_warps=1)
+                   RES2=res2 is not None, HOWN=hown is not None, num_warps=1)
 
 
 @triton.jit
@@ -707,22 +724,6 @@ def arm(btier) -> None:
                 raise RuntimeError("w2e_fp4 refused")
             if moe_w2_ep.active() and _S.lib.w2e_row_div(_S.eng, moe_w2_ep.ids()[0]):
                 raise RuntimeError("w2e_row_div refused")
-            if _PF_MODE == "slice":
-                if _S.lib.w2e_pf(_S.eng, 0, None, None, 0):
-                    raise RuntimeError("w2e_pf refused")
-                logger.info("moe_w2 CPU: static row-slice split (no prefetch)")
-            elif _PF:
-                _S.hhdr = torch.zeros((n, _HDR), dtype=torch.int32,
-                                      pin_memory=True)
-                _S.hids = torch.full((n, _HINT_MAX), -1, dtype=torch.int32,
-                                     pin_memory=True)
-                _S.hseq = torch.zeros(1, dtype=torch.int32, device=btier.dev)
-                rank = moe_w2_ep.ids()[1] if moe_w2_ep.active() else 0
-                if _S.lib.w2e_pf(_S.eng, rank, _S.hhdr.data_ptr(),
-                                 _S.hids.data_ptr(), _HINT_MAX):
-                    raise RuntimeError("w2e_pf refused")
-                logger.info("moe_w2 CPU: cache prefetch on (router "
-                            "lookahead, rank %d)", rank)
         elif vq:
             tab, cs = _vq_table()
             _S.vq_tab = tab
@@ -732,6 +733,23 @@ def arm(btier) -> None:
                 _S.eng = None
                 raise RuntimeError(f"VLLM_MOE_W2_VQ: CPU engine refused the "
                                    f"table (rc {rc}, H={H} I={I})")
+        if _PF_MODE == "slice" or (_PF and _S.hhdr is not None):
+            if _S.lib.w2e_pf(_S.eng, 0, None, None, 0):
+                raise RuntimeError("w2e_pf refused")
+            logger.info("moe_w2 CPU: static row-slice split (no prefetch)")
+        elif _PF:
+            _S.hhdr = torch.zeros((n, _HDR), dtype=torch.int32,
+                                  pin_memory=True)
+            _S.hids = torch.full((n, _HINT_MAX), -1, dtype=torch.int32,
+                                 pin_memory=True)
+            _S.hseq = torch.zeros(1, dtype=torch.int32, device=btier.dev)
+            pf_rank = (moe_w2_ep.ids()[1]
+                       if (moe_w2_ep.active() and (compact or _FULL)) else 0)
+            if _S.lib.w2e_pf(_S.eng, pf_rank, _S.hhdr.data_ptr(),
+                             _S.hids.data_ptr(), _HINT_MAX):
+                raise RuntimeError("w2e_pf refused")
+            logger.info("moe_w2 CPU: cache prefetch on (router "
+                        "lookahead, rank %d)", pf_rank)
         if hybrid:
             try:
                 _arm_helper(btier, keys, st, H, I, lim, vq)
@@ -802,7 +820,7 @@ def _arm_helper(btier, keys, st, H, I, lim, vq) -> None:
         if ids:
             own[i, torch.tensor(ids)] = 1
     _S.g_own = own
-    _S.g_snap = torch.zeros((n, E), dtype=torch.int32, device=btier.dev)
+    _S.g_snap = own.to(btier.dev)
     # fallback for the helper's dropped routes: the layer's top-ranked
     # expert outside the start set; never handed to the helper
     rank = moe_w2_helper.ranking(keys, E)

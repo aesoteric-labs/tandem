@@ -836,14 +836,14 @@ def triton_sparse_mla_dsv4(
         sinks is not None,
     )
 
-    # Restrict small-row dispatch to the captured DSpark graph geometries
-    # measured with both native cache page sizes on the RTX A6000.
+    # Enable fast packed decode for all small captured decode/DSpark batch sizes
+    # (1..32, including 2-stream SPEC_N=3 at T=8) on RTX A6000.
     fast_decode = (
         _SM86_FAST_DECODE
-        and num_tokens in (4, 12, 16, 24, 32)
+        and 1 <= num_tokens <= 32
         and pbs_main == 32
         and (idx_main.shape[-1] == 128
-             or (num_tokens in (12, 24) and idx_main.shape[-1] == 192 and not has_extra))
+             or (idx_main.shape[-1] == 192 and not has_extra))
         and (not has_extra or (idx_extra.shape[-1] == 512 and pbs_extra in (64, 128)))
     )
     fast_packed = (((_SM86_FAST_PREFILL and num_tokens >= 64) or fast_decode)

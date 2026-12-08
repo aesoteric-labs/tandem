@@ -360,16 +360,28 @@ class Helper:
         slots = sorted_ids.numel()
         pairs = slots // 4
         dev = x.device
-        xq = torch.zeros((T + 1, H), dtype=torch.float8_e4m3fn, device=dev)
-        xs = torch.zeros((T + 1, H // 32), dtype=torch.float32, device=dev)
-        cb._quant_a32(x, xq[:T], xs[:T], cb._G1)
-        valid = sorted_ids < T * kc
-        r = torch.where(valid, sorted_ids // kc,
-                        torch.full_like(sorted_ids, T))
-        a1 = xq.index_select(0, r)
-        as1 = xs.index_select(0, r)
+        a1 = torch.empty((slots, H), dtype=torch.float8_e4m3fn, device=dev)
+        as1 = torch.empty((slots, H // 32), dtype=torch.float32, device=dev)
+        qgather = (cb._QUANT_GATHER and cb._triton_e4m3() and cb._G1 == 32
+                   and cb._A32_DIRECT and H % 32 == 0 and x.stride(1) == 1)
+        if qgather:
+            from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+                get_fp8_min_max)
+            cb._quant_gather_kernel[(slots,)](
+                sorted_ids, x, a1, as1, T * kc, kc, H, x.stride(0), 1e-10,
+                get_fp8_min_max()[1], GROUPS=32, UE8M0=cb._A32_UE8M0,
+                num_warps=4)
+        else:
+            xq = torch.zeros((T + 1, H), dtype=torch.float8_e4m3fn, device=dev)
+            xs = torch.zeros((T + 1, H // 32), dtype=torch.float32, device=dev)
+            cb._quant_a32(x, xq[:T], xs[:T], cb._G1)
+            valid_q = sorted_ids < T * kc
+            r = torch.where(valid_q, sorted_ids // kc,
+                            torch.full_like(sorted_ids, T))
+            torch.index_select(xq.view(torch.uint8), 0, r,
+                               out=a1.view(torch.uint8))
+            torch.index_select(xs, 0, r, out=as1)
         c13 = torch.empty((slots, 2 * I), dtype=torch.bfloat16, device=dev)
-        act = torch.empty((slots, I), dtype=torch.bfloat16, device=dev)
         a2 = torch.empty((slots, I), dtype=torch.float8_e4m3fn, device=dev)
         as2 = torch.empty((slots, I // 32), dtype=torch.float32, device=dev)
         c2 = torch.empty((slots, H), dtype=torch.bfloat16, device=dev)
@@ -390,19 +402,38 @@ class Helper:
             H, (H // 32) * 4, 4 * I, I, (I // 32) * 4, 2 * H,
             n_rows, pairs, pairs * 6, 4, BLOCK=256)
         self.fns[("w2", H)](d[0], 2 * I, pairs, None)
-        if self.limit is None:
-            torch.ops._C.silu_and_mul(act, c13)
-        elif cb._SWIGLU_CLAMP_FP32:
-            cb._silu_and_mul_clamp_fp32(act, c13, self.limit)
+        if (cb._SILU_QUANT and cb._triton_e4m3() and self.limit is not None
+                and cb._SWIGLU_CLAMP_FP32 and cb._G2 == 32 and I % 32 == 0):
+            cb._silu_clamp_quant(c13, a2, as2, self.limit)
         else:
-            torch.ops._C.silu_and_mul_with_clamp(act, c13, self.limit, 1.0,
-                                                 0.0)
-        cb._quant_a32(act, a2, as2, cb._G2)
+            act = torch.empty((slots, I), dtype=torch.bfloat16, device=dev)
+            if self.limit is None:
+                torch.ops._C.silu_and_mul(act, c13)
+            elif cb._SWIGLU_CLAMP_FP32:
+                cb._silu_and_mul_clamp_fp32(act, c13, self.limit)
+            else:
+                torch.ops._C.silu_and_mul_with_clamp(act, c13, self.limit,
+                                                     1.0, 0.0)
+            cb._quant_a32(act, a2, as2, cb._G2)
         self.fns[("w2", I)](d[1], H, pairs, None)
+        # dummy-expert routes (ids == E) were never computed (garbage in c2):
+        # zero their weight so _deterministic_unpermute_kernel skips them
+        # (live = weight != 0.0 never reads c2, preventing 0.0 * NaN).
+        w_live = torch.where(ids != E, w, torch.zeros_like(w))
+        if cb._FUSED_UNPERMUTE:
+            n_routes = T * kc
+            inv = torch.empty(n_routes, dtype=torch.int32, device=dev)
+            cb._invert_sorted_ids_kernel[(triton.cdiv(slots, 256),)](
+                sorted_ids, inv, slots, n_routes, BLOCK=256)
+            out = torch.empty((T, H), dtype=torch.float32, device=dev)
+            cb._deterministic_unpermute_kernel[(T, triton.cdiv(H, 256))](
+                c2, w_live, inv, inv, out, H, c2.stride(0),
+                w_live.stride(0), w_live.stride(1), out.stride(0),
+                TOP_K=kc, HAS_ROW_MASK=False, BLOCK_H=256)
+            return out
+        valid = sorted_ids < T * kc
         route = sorted_ids.clamp(max=T * kc - 1)
-        ws = w.reshape(-1)[route]
-        # dummy-expert rows were never computed (garbage): drop them by
-        # destination, not by weight
+        ws = w_live.reshape(-1)[route]
         valid = valid & (ids.reshape(-1)[route] != E)
         ws = torch.where(valid, ws, torch.zeros_like(ws))
         dst = torch.where(valid, sorted_ids,
