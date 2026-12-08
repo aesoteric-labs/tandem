@@ -145,6 +145,9 @@ if [ -d "$JIT" ] && [ ! -e "$(dirname "$JIT")/.sparse_mla_sm120.dsv41" ]; then
   mv "$JIT" "$JIT.stock-$(date +%s)"   # rebuild from the patched sources
 fi
 mkdir -p "$(dirname "$JIT")" && touch "$(dirname "$JIT")/.sparse_mla_sm120.dsv41"
+# Drop prebuilt AOT flashinfer_jit_cache SM120 sparse-MLA (compiled for page_block_size=64 only)
+# so FlashInfer JIT-compiles our patched page-32 SM120 kernel inside vllm/vllm-openai containers.
+rm -rf "$SP/flashinfer_jit_cache/providers/sm120f/jit_cache/sparse_mla_sm120"
 DG=$SP/vllm/third_party/deep_gemm/_C.cpython-312-x86_64-linux-gnu.so
 [ -e "$DG.orig" ] || cp -p "$DG" "$DG.orig"
 cp "$DG_SO" "$DG.tandem-new" && mv -f "$DG.tandem-new" "$DG"
