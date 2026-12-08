@@ -985,6 +985,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dummy_mm_inputs, mm_budget
                 )
 
+        from vllm.model_executor.layers.quantization.utils import moe_w2_cubit
+
+        # Large dummy batches are divided into balanced MoE slices. Their
+        # slices can be smaller than a single slice of a shorter real batch.
+        # Reserve the single-slice high-water mark before graph capture.
+        moe_slice = moe_w2_cubit._PREFILL_SLICE
+        if moe_w2_cubit.enabled() and 0 < moe_slice < self.max_num_tokens:
+            self._dummy_run(
+                moe_slice, skip_attn=True, is_profile=True,
+                randomize_inputs=randomize_inputs,
+            )
+
         hidden_states, sample_hidden_states = self._dummy_run(
             self.max_num_tokens,
             skip_attn=True,

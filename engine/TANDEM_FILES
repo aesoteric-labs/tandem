@@ -48,6 +48,7 @@ vllm/model_executor/layers/quantization/utils/prefill_timers.py
 vllm/model_executor/layers/quantization/utils/tandem_gemv8.py
 vllm/model_executor/layers/quantization/utils/tandem_pkg.py
 vllm/model_executor/layers/quantization/utils/tandem_stats.py
+vllm/model_executor/layers/sparse_attn_indexer.py
 vllm/model_executor/model_loader/ep_weight_filter.py
 vllm/model_executor/warmup/jit_warmup_triton_helper.py
 vllm/models/deepseek_v4/attention.py
@@ -77,8 +78,12 @@ vllm/models/deepseek_v41/nvidia/ops/w8a16_wo_a.py
 vllm/multimodal/inputs.py
 vllm/utils/deep_gemm.py
 vllm/utils/flashinfer.py
+vllm/v1/attention/backends/mla/indexer.py
 vllm/v1/attention/backends/mla/sparse_swa.py
+vllm/v1/attention/ops/sm86_batched_index.py
+vllm/v1/attention/ops/sm86_candidate.py
 vllm/v1/attention/ops/sm86_paged.py
+vllm/v1/attention/ops/sm86_prefill.py
 vllm/v1/attention/ops/triton_paged_mqa_logits_dsv4.py
 vllm/v1/attention/ops/triton_sparse_mla_dsv4.py
 vllm/v1/core/block_pool.py

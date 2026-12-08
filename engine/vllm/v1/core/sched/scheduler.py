@@ -628,10 +628,17 @@ class Scheduler(SchedulerInterface):
             else 0
         )
         if long_prefill_token_threshold > 0 and self.adaptive_long_prefill_threshold:
-            # Floor the cap at a fair share of the input budget so it never
-            # cuts a request below max_num_batched_tokens / num requests.
+            # Decode needs a small, bounded token share. Divide the remaining
+            # budget among prefills, reserving each decoder's entire draft.
+            active_decoders = sum(
+                request.num_computed_tokens >= request.num_prompt_tokens
+                for request in self.running
+            )
+            decode_budget = active_decoders * (self.num_spec_tokens + 1)
+            prefill_budget = max(input_budget - decode_budget - draft_slots, 0)
+            prefill_contenders = max(1, num_eligible_reqs - active_decoders)
             long_prefill_token_threshold = max(
-                long_prefill_token_threshold, input_budget // num_eligible_reqs
+                long_prefill_token_threshold, prefill_budget // prefill_contenders
             )
 
         # First, schedule the RUNNING requests.

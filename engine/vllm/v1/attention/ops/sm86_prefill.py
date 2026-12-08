@@ -85,6 +85,9 @@ def prefill_scores(q, kv, weights, starts, ends):
         return None
     scale = scale.reshape(-1)
     rows, cols = qv.shape[0], k.shape[0]
+    if rows >= 128 and cols >= 4096:
+        from vllm.v1.attention.ops.sm86_batched_index import launch
+        return launch(qv, k, scale, weights, starts, ends)
     out = torch.empty((rows, cols), dtype=torch.float32, device=qv.device)
     if rows and cols:
         tile = 64
