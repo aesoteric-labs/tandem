@@ -182,6 +182,7 @@ class BlockPool:
 
         # Cache for block lookup
         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap()
+        self.prefix_removals = {"capacity": 0, "expired": 0, "invalidated": 0}
         self.prefix_deadlines: OrderedDict[int, float] = OrderedDict()
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
 
@@ -205,7 +206,7 @@ class BlockPool:
             block_id, deadline = next(iter(self.prefix_deadlines.items()))
             if deadline > now:
                 return deadline
-            self._maybe_evict_cached_block(self.blocks[block_id])
+            self._maybe_evict_cached_block(self.blocks[block_id], reason="expired")
         return None
 
     def _refresh_prefix_deadline(self, block: KVCacheBlock, now: float) -> None:
@@ -712,7 +713,7 @@ class BlockPool:
         # In order to only iterate the list once, we duplicated code a bit
         if self.enable_caching:
             for block in ret:
-                self._maybe_evict_cached_block(block)
+                self._maybe_evict_cached_block(block, reason="capacity")
                 assert block.ref_cnt == 0
                 block.ref_cnt += 1
                 if self.metrics_collector:
@@ -752,7 +753,7 @@ class BlockPool:
                 released.append(block)
         self.free_block_queue.append_n(released)
 
-    def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
+    def _maybe_evict_cached_block(self, block: KVCacheBlock, *, reason: str = "invalidated") -> bool:
         """If a block is cached in `cached_block_hash_to_block`, we reset its hash
         metadata and evict it from the cache.
 
@@ -772,6 +773,7 @@ class BlockPool:
             # The block doesn't have hash, eviction is not needed
             return False
 
+        self.prefix_removals[reason] += 1
         self._emit_block_removed_events(evicted_hashes)
         return True
 

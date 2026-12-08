@@ -89,6 +89,8 @@ vllm/v1/core/sched/scheduler.py
 vllm/v1/engine/core.py
 vllm/v1/engine/input_processor.py
 vllm/v1/executor/multiproc_executor.py
+vllm/v1/metrics/loggers.py
+vllm/v1/metrics/stats.py
 vllm/v1/outputs.py
 vllm/v1/request.py
 vllm/v1/tandem_cache_policy.py

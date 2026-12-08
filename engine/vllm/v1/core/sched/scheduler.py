@@ -2904,6 +2904,12 @@ class Scheduler(SchedulerInterface):
             if self.kv_metrics_collector is not None
             else []
         )
+        prefix_removals: dict[str, int] = {}
+        for pool in self.kv_cache_manager.prefix_pools:
+            for reason, count in pool.prefix_removals.items():
+                if count:
+                    prefix_removals[reason] = prefix_removals.get(reason, 0) + count
+                    pool.prefix_removals[reason] = 0
         spec_stats = spec_decoding_stats
         connector_stats_payload = (
             kv_connector_stats.to_dict() if kv_connector_stats else None
@@ -2921,6 +2927,7 @@ class Scheduler(SchedulerInterface):
             prefix_cache_stats=prefix_cache_stats,
             connector_prefix_cache_stats=connector_prefix_cache_stats,
             kv_cache_eviction_events=eviction_events,
+            prefix_cache_block_removals=prefix_removals,
             spec_decoding_stats=spec_stats,
             kv_connector_stats=connector_stats_payload,
             cudagraph_stats=cudagraph_stats,
