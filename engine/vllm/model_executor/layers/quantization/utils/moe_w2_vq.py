@@ -366,18 +366,21 @@ __device__ __forceinline__ void cp8(void *s, const void *g) {
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 
-template <int K, int NB, int MT, int WR, int WT, int S, int P, int SA64>
+template <int K, int NB, int MT, int WR, int WT, int S, int P, int SA64, int F16>
 __device__ __forceinline__ void wvqs(const u64 *descs, const u64 *tab) {
   static_assert(S >= 3, "pipeline depth");
   constexpr int NW = WR * WT, NTH = 32 * NW, KB = K / 64, G = K / 32, BB = 256;
   constexpr int JB = NB / WR, NTW = MT / 8 / WT, AST = 64;
   constexpr int SC = NB * BB, SA = MT * AST, SAS = MT * 8, SW = NB * 48;
   constexpr int SS = SC + SA + SAS + SW;
+  constexpr size_t TAB_B = (size_t)(F16 ? 2 * P : P) * 8;
+  constexpr size_t WD_B = (size_t)2 * NB * (F16 ? 4 : 2) * 32 * 16;
+  constexpr size_t RS_B = (size_t)2 * NB * 32 * 4;
   extern __shared__ __align__(16) u8 sm[];
   u64 *C = (u64 *)sm;
-  uint4 *Wd = (uint4 *)(sm + P * 8);                         // [2][NB][2][32]
-  float *Rs = (float *)(sm + P * 8 + 2 * NB * 64 * 16);      // [2][NB][2][16]
-  u8 *St = sm + P * 8 + 2 * NB * 64 * 16 + 2 * NB * 32 * 4;  // [S][SS]
+  uint4 *Wd = (uint4 *)(sm + TAB_B);                         // [2][NB][F16?4:2][32]
+  float *Rs = (float *)(sm + TAB_B + WD_B);                  // [2][NB][2][16]
+  u8 *St = sm + TAB_B + WD_B + RS_B;                         // [S][SS]
   const u64 *d = descs + blockIdx.y * 6;
   const int m = (int)d[5];
   if (m <= 0) return;
@@ -391,7 +394,18 @@ __device__ __forceinline__ void wvqs(const u64 *descs, const u64 *tab) {
   const int gid = lane >> 2, tid = lane & 3;
   const int nb0 = blockIdx.x * NB;
   const int wr = warp % WR, wt = warp / WR;
-  for (int i = threadIdx.x; i < P; i += NTH) C[i] = tab[i];
+  for (int i = threadIdx.x; i < P; i += NTH) {
+    if (F16) {
+      const u64 t = tab[i];
+      u32 x0, x1, x2, x3;
+      e4m3x4_f16((u32)t, x0, x1);
+      e4m3x4_f16((u32)(t >> 32), x2, x3);
+      C[2 * i] = (u64)x0 | ((u64)x1 << 32);
+      C[2 * i + 1] = (u64)x2 | ((u64)x3 << 32);
+    } else {
+      C[i] = tab[i];
+    }
+  }
   auto issue = [&](int kb) {
     u8 *st = St + (kb % S) * SS;
     for (int i = threadIdx.x; i < NB * 16; i += NTH) {
@@ -416,18 +430,38 @@ __device__ __forceinline__ void wvqs(const u64 *descs, const u64 *tab) {
 #pragma unroll
     for (int j = warp; j < NB; j += NW) {
       const uint2 w = *(const uint2 *)(st + j * BB + lane * 8);
-      u32 a[2][2][2];
+      if (F16) {
+        u32 a[2][2][4];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const u32 code = ((i < 2 ? w.x : w.y) >> (16 * (i & 1))) & 0xffffu;
-        u32 sg = code & 0x7fu;
-        sg |= (__popc(sg) & 1u) << 7;
-        const u64 v = C[code >> 7];
-        a[i >> 1][i & 1][0] = (u32)v ^ sgn4(sg);
-        a[i >> 1][i & 1][1] = (u32)(v >> 32) ^ sgn4(sg >> 4);
+        for (int i = 0; i < 4; ++i) {
+          const u32 code = ((i < 2 ? w.x : w.y) >> (16 * (i & 1))) & 0xffffu;
+          u32 sg = code & 0x7fu;
+          sg |= (__popc(sg) & 1u) << 7;
+          const u64 c0 = C[2 * (code >> 7)], c1 = C[2 * (code >> 7) + 1];
+          a[i >> 1][i & 1][0] = (u32)c0 ^ sgn2(sg);
+          a[i >> 1][i & 1][1] = (u32)(c0 >> 32) ^ sgn2(sg >> 2);
+          a[i >> 1][i & 1][2] = (u32)c1 ^ sgn2(sg >> 4);
+          a[i >> 1][i & 1][3] = (u32)(c1 >> 32) ^ sgn2(sg >> 6);
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          Wd[((buf * NB + j) * 4 + 2 * h + 0) * 32 + lane] = make_uint4(a[h][0][0], a[h][1][0], a[h][0][1], a[h][1][1]);
+          Wd[((buf * NB + j) * 4 + 2 * h + 1) * 32 + lane] = make_uint4(a[h][0][2], a[h][1][2], a[h][0][3], a[h][1][3]);
+        }
+      } else {
+        u32 a[2][2][2];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const u32 code = ((i < 2 ? w.x : w.y) >> (16 * (i & 1))) & 0xffffu;
+          u32 sg = code & 0x7fu;
+          sg |= (__popc(sg) & 1u) << 7;
+          const u64 v = C[code >> 7];
+          a[i >> 1][i & 1][0] = (u32)v ^ sgn4(sg);
+          a[i >> 1][i & 1][1] = (u32)(v >> 32) ^ sgn4(sg >> 4);
+        }
+        Wd[((buf * NB + j) * 2 + 0) * 32 + lane] = make_uint4(a[0][0][0], a[0][1][0], a[0][0][1], a[0][1][1]);
+        Wd[((buf * NB + j) * 2 + 1) * 32 + lane] = make_uint4(a[1][0][0], a[1][1][0], a[1][0][1], a[1][1][1]);
       }
-      Wd[((buf * NB + j) * 2 + 0) * 32 + lane] = make_uint4(a[0][0][0], a[0][1][0], a[0][0][1], a[0][1][1]);
-      Wd[((buf * NB + j) * 2 + 1) * 32 + lane] = make_uint4(a[1][0][0], a[1][1][0], a[1][0][1], a[1][1][1]);
       if (lane < 16) {
         const u8 *s = st + SC + SA + SAS + j * 48;
         const int T = (int)s[lane] - 128;
@@ -463,17 +497,23 @@ __device__ __forceinline__ void wvqs(const u64 *descs, const u64 *tab) {
     if (live > 0) {
       const int buf = kb & 1;
       const u8 *st = St + (kb % S) * SS;
-      uint4 f[JB][2];
+      uint4 f[JB][F16 ? 4 : 2];
       float r[JB][2][2];
 #pragma unroll
-      for (int jj = 0; jj < JB; ++jj)
+      for (int jj = 0; jj < JB; ++jj) {
+        const int j = wr * JB + jj;
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-          const int j = wr * JB + jj;
-          f[jj][h] = Wd[((buf * NB + j) * 2 + h) * 32 + lane];
+          if (F16) {
+            f[jj][2 * h + 0] = Wd[((buf * NB + j) * 4 + 2 * h + 0) * 32 + lane];
+            f[jj][2 * h + 1] = Wd[((buf * NB + j) * 4 + 2 * h + 1) * 32 + lane];
+          } else {
+            f[jj][h] = Wd[((buf * NB + j) * 2 + h) * 32 + lane];
+          }
           r[jj][h][0] = Rs[((buf * NB + j) * 2 + h) * 16 + gid];
           r[jj][h][1] = Rs[((buf * NB + j) * 2 + h) * 16 + gid + 8];
         }
+      }
 #pragma unroll
       for (int q = 0; q < NTW; ++q) {
         if (q >= live) break;
@@ -482,18 +522,49 @@ __device__ __forceinline__ void wvqs(const u64 *descs, const u64 *tab) {
         const u8 *a = st + SC + row * AST + (tid & 1) * 8;
         const float *sp = (const float *)(st + SC + SA) + (8 * n + tid * 2) * 2;
         u32 b[4];
+        u32 bh[2][4];
         float sa[2][2];
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
           const uint2 x = *(const uint2 *)(a + (((2 * h + (tid >> 1)) ^ (row & 2)) * 16));
-          b[2 * h] = x.x;
-          b[2 * h + 1] = x.y;
+          if (F16) {
+            e4m3x4_f16(x.x, bh[h][0], bh[h][1]);
+            e4m3x4_f16(x.y, bh[h][2], bh[h][3]);
+          } else {
+            b[2 * h] = x.x;
+            b[2 * h + 1] = x.y;
+          }
           sa[h][0] = sp[h];
           sa[h][1] = sp[2 + h];
         }
 #pragma unroll
         for (int jj = 0; jj < JB; ++jj) {
-          if (SA64) {
+          if (F16) {
+            if (SA64) {
+              float p0[4] = {0.f, 0.f, 0.f, 0.f}, p1[4] = {0.f, 0.f, 0.f, 0.f};
+              mma16(p0, f[jj][0].x, f[jj][0].y, f[jj][0].z, f[jj][0].w, bh[0][0], bh[0][1]);
+              mma16(p0, f[jj][1].x, f[jj][1].y, f[jj][1].z, f[jj][1].w, bh[0][2], bh[0][3]);
+              mma16(p1, f[jj][2].x, f[jj][2].y, f[jj][2].z, f[jj][2].w, bh[1][0], bh[1][1]);
+              mma16(p1, f[jj][3].x, f[jj][3].y, f[jj][3].z, f[jj][3].w, bh[1][2], bh[1][3]);
+              acc[q][jj][0] = fmaf(fmaf(p1[0], r[jj][1][0], p0[0] * r[jj][0][0]), sa[0][0], acc[q][jj][0]);
+              acc[q][jj][1] = fmaf(fmaf(p1[1], r[jj][1][0], p0[1] * r[jj][0][0]), sa[0][1], acc[q][jj][1]);
+              acc[q][jj][2] = fmaf(fmaf(p1[2], r[jj][1][1], p0[2] * r[jj][0][1]), sa[0][0], acc[q][jj][2]);
+              acc[q][jj][3] = fmaf(fmaf(p1[3], r[jj][1][1], p0[3] * r[jj][0][1]), sa[0][1], acc[q][jj][3]);
+            } else {
+#pragma unroll
+              for (int h = 0; h < 2; ++h) {
+                float p[4] = {0.f, 0.f, 0.f, 0.f};
+                mma16(p, f[jj][2 * h + 0].x, f[jj][2 * h + 0].y, f[jj][2 * h + 0].z, f[jj][2 * h + 0].w,
+                      bh[h][0], bh[h][1]);
+                mma16(p, f[jj][2 * h + 1].x, f[jj][2 * h + 1].y, f[jj][2 * h + 1].z, f[jj][2 * h + 1].w,
+                      bh[h][2], bh[h][3]);
+                acc[q][jj][0] = fmaf(p[0], sa[h][0] * r[jj][h][0], acc[q][jj][0]);
+                acc[q][jj][1] = fmaf(p[1], sa[h][1] * r[jj][h][0], acc[q][jj][1]);
+                acc[q][jj][2] = fmaf(p[2], sa[h][0] * r[jj][h][1], acc[q][jj][2]);
+                acc[q][jj][3] = fmaf(p[3], sa[h][1] * r[jj][h][1], acc[q][jj][3]);
+              }
+            }
+          } else if (SA64) {
             float p0[4], p1[4];
             mma(p0, f[jj][0].x, f[jj][0].y, f[jj][0].z, f[jj][0].w, b[0], b[1]);
             mma(p1, f[jj][1].x, f[jj][1].y, f[jj][1].z, f[jj][1].w, b[2], b[3]);
@@ -539,47 +610,55 @@ __device__ __forceinline__ void wvqs(const u64 *descs, const u64 *tab) {
 
 _ENTRY_SMEM = r"""
 extern "C" __global__ void __launch_bounds__({threads}, 1)
-{name}(const u64 *descs, const u64 *tab) {{ wvqs<{K}, {NB}, {MT}, {WR}, {WT}, {S}, {P}, {SA64}>(descs, tab); }}
+{name}(const u64 *descs, const u64 *tab) {{ wvqs<{K}, {NB}, {MT}, {WR}, {WT}, {S}, {P}, {SA64}, {F16}>(descs, tab); }}
 """
 
-# (NB, MT, WR, WT, S): 256 rows x 128 tokens, 8 warps (4 x 2), 3 stages
-SMEM_CFG = tuple(int(x) for x in os.getenv("VLLM_MOE_W2_VQ_SMEM_CFG",
-                                           "16,128,4,2,3").split(","))
+# (NB, MT, WR, WT, S):
+#   e4m3: 256 rows x 128 tokens, 8 warps (4 x 2), 3 stages (83 KB smem)
+#   f16 (SM86/SM90): 128 rows x 128 tokens, 8 warps (4 x 2), 3 stages (78 KB smem < 99 KB SM86)
+_SMEM_CFG_ENV = os.getenv("VLLM_MOE_W2_VQ_SMEM_CFG")
+SMEM_CFG = tuple(int(x) for x in (_SMEM_CFG_ENV or "16,128,4,2,3").split(","))
+SMEM_CFG_F16 = tuple(int(x) for x in (_SMEM_CFG_ENV or "8,128,4,2,3").split(","))
 
 
-def smem_bytes(nb, mt, s, P=512):
-    return (P * 8 + 2 * nb * 64 * 16 + 2 * nb * 32 * 4
+def smem_bytes(nb, mt, s, P=512, f16=False):
+    return ((2 if f16 else 1) * P * 8
+            + 2 * nb * (128 if f16 else 64) * 16
+            + 2 * nb * 32 * 4
             + s * (nb * 256 + mt * 64 + mt * 8 + nb * 48))
 
 
-def make_launchers_smem(ks, P=512, cfg=None, sa64=True) -> dict:
+def make_launchers_smem(ks, P=512, cfg=None, sa64=True, f16=None) -> dict:
     """{("vqs", K): fn(desc, table, n_rows, pairs, stream=None)}: the shared-
-    memory prefill kernel (e4m3 mma: SM89/SM120). Descriptors as the other
-    tiers, m <= MT rows; n_rows a multiple of 16 * NB. sa64: activation
-    scales constant per 64 k (A group >= 64)."""
+    memory decode-once prefill kernel (e4m3 mma on SM89/SM100/SM120, f16 mma
+    on SM80/SM86/SM90). Descriptors as the other tiers, m <= MT rows; n_rows
+    a multiple of 16 * NB. sa64: activation scales constant per 64 k."""
     from vllm.model_executor.layers.quantization.utils import moe_w2_cubit
-    nb, mt, wr, wt, st = cfg or SMEM_CFG
-    assert nb % wr == 0 and mt % (8 * wt) == 0 and st >= 3
     torch.zeros(1, device="cuda")
     cap = torch.cuda.get_device_capability()
+    if f16 is None:
+        f16 = moe_w2_mma.dot_mode() != "e4m3"
+    nb, mt, wr, wt, st = cfg or (SMEM_CFG_F16 if f16 else SMEM_CFG)
+    assert nb % wr == 0 and mt % (8 * wt) == 0 and st >= 3
     arch = os.getenv("VLLM_MOE_W2_MMA_ARCH") or f"sm_{cap[0]}{cap[1]}"
     src = moe_w2_mma._SRC + _SRC + _SRC_SMEM
     names = {}
     for k in ks:
         if k % 256:
             continue
-        name = f"moe_vqs_p{P}_k{k}_nb{nb}_mt{mt}_wr{wr}_wt{wt}_s{st}_a{int(sa64)}"
+        name = (f"moe_vqs_p{P}_k{k}_nb{nb}_mt{mt}_wr{wr}_wt{wt}_s{st}"
+                f"_a{int(sa64)}_f{int(f16)}")
         names[("vqs", k)] = name
         src += _ENTRY_SMEM.format(threads=32 * wr * wt, name=name, K=k, NB=nb,
                                   MT=mt, WR=wr, WT=wt, S=st, P=P,
-                                  SA64=int(sa64))
+                                  SA64=int(sa64), F16=int(f16))
     img = moe_w2_mma._compile(src, arch)
     cu = moe_w2_cubit._driver()
     mod = ctypes.c_void_p()
     moe_w2_cubit._ck(cu.cuModuleLoadData(ctypes.byref(mod), img),
                      "cuModuleLoadData moe_w2_vq smem")
     moe_w2_mma._modules.append((mod, img))
-    sb = smem_bytes(nb, mt, st, P)
+    sb = smem_bytes(nb, mt, st, P, f16=f16)
     fns = {}
     for key, name in names.items():
         fn = ctypes.c_void_p()
@@ -589,7 +668,8 @@ def make_launchers_smem(ks, P=512, cfg=None, sa64=True) -> dict:
         # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
         moe_w2_cubit._ck(cu.cuFuncSetAttribute(fn, 8, sb), f"smem {name}")
         fns[key] = _launcher_smem(fn, key[1], nb, 32 * wr * wt, sb)
-        fns[key].dot, fns[key].mt, fns[key].sa64 = "e4m3", mt, sa64
+        fns[key].dot = "f16" if f16 else "e4m3"
+        fns[key].mt, fns[key].sa64 = mt, sa64
     return fns
 
 

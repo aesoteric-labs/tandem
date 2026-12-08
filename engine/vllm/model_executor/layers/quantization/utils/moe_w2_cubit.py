@@ -629,9 +629,10 @@ def _install_vq(ks) -> None:
             "VLLM_MOE_W2_VQ_PREFILL_CFG", "4,2,1,4").split(","))
         vfns.update(moe_w2_vq.make_launchers(vks, P, cfg=pcfg,
                                              tiers=("vqmc8",)))
+    use_e4m3 = moe_w2_mma.dot_mode() == "e4m3"
     if (_VQ_PREFILL_MB == 32 and _VQ_SMEM
-            and moe_w2_mma.dot_mode() == "e4m3"):
-        if _VQ_BS and moe_w2_vq.bs_supported():
+            and (use_e4m3 or os.getenv("VLLM_MOE_W2_VQ_SMEM_F16", "0") == "1")):
+        if use_e4m3 and _VQ_BS and moe_w2_vq.bs_supported():
             if not _A32_UE8M0:
                 raise RuntimeError("VLLM_MOE_W2_VQ_BS=1 needs power-of-two "
                                    "activation scales: VLLM_MOE_W2_A32_UE8M0=1")
@@ -640,7 +641,8 @@ def _install_vq(ks) -> None:
         else:
             # SA64 fold: valid when both A groups cover whole 64-k blocks
             sfns = moe_w2_vq.make_launchers_smem(
-                vks, P, sa64=(_G1 % 64 == 0 and _G2 % 64 == 0))
+                vks, P, sa64=(_G1 % 64 == 0 and _G2 % 64 == 0),
+                f16=not use_e4m3)
         vfns.update(sfns)
         f0 = next(iter(sfns.values()), None)
         if f0 is not None:
