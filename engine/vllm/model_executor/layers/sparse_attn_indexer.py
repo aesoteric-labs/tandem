@@ -733,6 +733,7 @@ def sparse_attn_indexer(
             if use_fp4_cache
             else padded_q_quant_decode_tokens
         )
+        candidate_logits = None
         if current_platform.is_xpu():
             if padded_q_scale is not None:
                 raise RuntimeError("XPU fp8_paged_mqa_logits does not support FP4 Q")
@@ -749,17 +750,37 @@ def sparse_attn_indexer(
                 max_model_len,
             )
         else:
-            logits = fp8_fp4_paged_mqa_logits(
-                (padded_q_quant_cast, padded_q_scale),
-                kv_cache,
-                weights[:num_padded_tokens],
-                seq_lens,
-                decode_metadata.block_table,
-                decode_metadata.schedule_metadata,
-                max_model_len=max_model_len,
-                clean_logits=False,
-                indices=decode_metadata.indices,
-            )
+            if (
+                candidate_backend is not None
+                and candidate_blocks is not None
+                and not candidate_write
+                and padded_q_scale is None
+                and decode_metadata.indices is None
+            ):
+                ends_2d = seq_lens if seq_lens.ndim == 2 else seq_lens.unsqueeze(1)
+                candidate_logits = candidate_backend.decode(
+                    padded_q_quant_cast,
+                    kv_cache,
+                    weights[:num_padded_tokens],
+                    ends_2d,
+                    decode_metadata.block_table,
+                    candidate_blocks[:num_padded_tokens],
+                    max_model_len,
+                )
+            if candidate_logits is not None:
+                logits = candidate_logits
+            else:
+                logits = fp8_fp4_paged_mqa_logits(
+                    (padded_q_quant_cast, padded_q_scale),
+                    kv_cache,
+                    weights[:num_padded_tokens],
+                    seq_lens,
+                    decode_metadata.block_table,
+                    decode_metadata.schedule_metadata,
+                    max_model_len=max_model_len,
+                    clean_logits=False,
+                    indices=decode_metadata.indices,
+                )
         num_rows = logits.shape[0]
         if candidate_blocks is not None:
             # Two-level selection (v4.1) on the decode logits; columns are
@@ -780,7 +801,7 @@ def sparse_attn_indexer(
                     decode_candidates,
                     row_repeat,
                 )
-            else:
+            elif candidate_logits is None:
                 _apply_candidate_mask(
                     logits,
                     None,

@@ -1345,7 +1345,10 @@ struct Engine {
   // phase 4: prefetch this thread's compute slices of the expected experts (codes + scales of its w13 row
   // blocks, then its w2 row blocks) into L2; thread 0 (the master) aborts on a new job
   void pf_units(int tid, int nb13, int nb2) {
-    const int b13 = H * 8, s13b = H / 2, b2 = I * 8, s2b = I / 2;
+    const size_t b13 = off_s13 / (size_t)nb13;
+    const size_t s13b = (off_c2 - off_s13) / (size_t)nb13;
+    const size_t b2 = (off_s2 - off_c2) / (size_t)nb2;
+    const size_t s2b = (slot_bytes - off_s2) / (size_t)nb2;
     const long l13 = (long)nb13 * tid / n_thr, h13 = (long)nb13 * (tid + 1) / n_thr;
     const long l2 = (long)nb2 * tid / n_thr, h2 = (long)nb2 * (tid + 1) / n_thr;
     // demand loads, one per line: software prefetches beyond the miss buffers are dropped (Zen 4: a 300 KB

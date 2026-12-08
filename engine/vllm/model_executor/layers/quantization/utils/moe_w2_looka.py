@@ -56,8 +56,7 @@ _PILOT = os.getenv("VLLM_MOE_W2_PILOT", "0") == "1"
 # L+1 goes to the CPU engine, which reads its cold experts ahead
 # (moe_w2_cpu.hint); prediction only, no counters
 _HINT = (os.getenv("VLLM_MOE_W2_COLD_HINT", "0") == "1"
-         or (os.getenv("VLLM_MOE_W2_FP4_FULL", "") != ""
-             and os.getenv("VLLM_MOE_W2_CPU_PF", "0") == "1"))
+         or os.getenv("VLLM_MOE_W2_CPU_PF", "0") == "1")
 # top-K predictions kept per position: the head of the router ranking is
 # more reliable than the tail (colibri's PILOT_K) — and it bounds both the
 # in-graph topk and the per-tick prefetch fan-out.

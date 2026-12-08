@@ -1215,6 +1215,9 @@ class DeltaTier:
                 f"experts mapped (first unmapped: {unmapped[:8]}) — "
                 f"refusing to serve a partial membership")
         self._frozen = True
+        if not _FP4_FULL:
+            self._n_staged = len(self._store)
+            self._store.release()
         per_layer = torch.zeros(self.n_layers, dtype=torch.int32)
         for li, _ in pairs:
             per_layer[li] += 1
@@ -2612,7 +2615,7 @@ class DeltaTier:
                     self._guard_ema0 = pct
         if _KPI_EVERY <= 0 or self._kpi_steps < _KPI_EVERY:
             return
-        cov_total = max(len(self._store), 1) * self.E
+        cov_total = max(getattr(self, "_n_staged", 0) or len(self._store), 1) * self.E
         unfixed = (f"; UNRESTORED experts: {self._kpi_unfixed} "
                    "(pool too tight — quality at risk)"
                    if self._kpi_unfixed else "")
@@ -2717,7 +2720,7 @@ class DeltaTier:
         # (len(self._store)) rather than the full slot_table (n_layers*E), so
         # the reported %experts is honest per-rank. On TP/1-GPU every layer is
         # hosted on each rank -> len(self._store) == n_layers -> unchanged.
-        total = max(len(self._store), 1) * self.E
+        total = max(getattr(self, "_n_staged", 0) or len(self._store), 1) * self.E
         hr = 100.0 * self._win_hits / max(self._win_active, 1.0)
         hrd = 100.0 * self._win_hits_d / max(self._win_active_d, 1)
         logger.info(
