@@ -62,7 +62,7 @@ CC=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | sort -u | tr '\n
 GOOD=0
 for c in $CC; do
   case $c in
-    12.0|9.0|8.9|8.6) GOOD=1 ;;
+    12.0|10.0|9.0|8.9|8.6) GOOD=1 ;;
     *) say "warning: GPU with compute capability $c is not supported; do not use it with Tandem" ;;
   esac
 done
