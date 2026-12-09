@@ -240,8 +240,9 @@ class _RegisteredBuffer:
     huge pages under the usual shmem_enabled=never, so the mapping is
     private (nothing forks with it)."""
 
-    def __init__(self, nbytes: int):
+    def __init__(self, nbytes: int, defer_register: bool = False):
         n = max(int(nbytes), 1)
+        self._nbytes = int(nbytes)
         if _PIN_THP:
             self._mm = mmap.mmap(-1, n, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
             try:
@@ -252,9 +253,16 @@ class _RegisteredBuffer:
             self._mm = mmap.mmap(-1, n)
         self.tensor = torch.frombuffer(self._mm, dtype=torch.uint8)
         self._ptr = self.tensor.data_ptr()
-        rc = torch.cuda.cudart().cudaHostRegister(self._ptr, int(nbytes), 3)
+        self._registered = False
+        if not defer_register:
+            self.register()
+
+    def register(self) -> None:
+        if self._registered or self._nbytes <= 0:
+            return
+        rc = torch.cuda.cudart().cudaHostRegister(self._ptr, self._nbytes, 3)
         if int(rc) != 0:
-            raise RuntimeError(f"cudaHostRegister({nbytes} B) failed: {rc}")
+            raise RuntimeError(f"cudaHostRegister({self._nbytes} B) failed: {rc}")
         self._registered = True
 
     def release(self) -> None:
@@ -332,6 +340,136 @@ class PinnedHostStore:
             host[:, off:off + t.shape[1]].copy_(t, non_blocking=False)
             off += t.shape[1]
         assert off == self.slot_bytes, (off, self.slot_bytes)
+        self._layers[layer_key] = host
+
+    def add_layer_from_files(
+        self,
+        layer_key: int,
+        files: list[str],
+        part_row_bytes: tuple[int, ...],
+        n_experts: int,
+        owned=None,
+    ) -> None:
+        """Read a layer's plane files straight into the pinned host tensor.
+
+        Avoids the 3.31 GiB/layer pageable read buffer + CPU->GPU->CPU PCIe
+        bounce + CPU->pinned memcpy, and under EP reads only owned experts.
+        When `_EXACT_PIN` is active, pages are populated via `os.preadv`
+        before `cudaHostRegister` so the kernel faults each huge page once
+        with real weight data instead of zero-filling then overwriting.
+        """
+        if len(files) != len(part_row_bytes):
+            raise ValueError(
+                f"files ({len(files)}) != part_row_bytes ({len(part_row_bytes)})")
+        if sum(part_row_bytes) != self.slot_bytes:
+            raise ValueError(
+                f"part_row_bytes sum {sum(part_row_bytes)} != slot_bytes "
+                f"{self.slot_bytes}")
+        if owned is not None:
+            target_experts = sorted(int(e) for e in owned)
+            rmap = [-1] * n_experts
+            for row_idx, ei in enumerate(target_experts):
+                if not 0 <= ei < n_experts:
+                    raise ValueError(
+                        f"owned expert {ei} outside [0, {n_experts})")
+                rmap[ei] = row_idx
+        else:
+            target_experts = list(range(n_experts))
+            rmap = None
+
+        n_rows = len(target_experts)
+        if n_rows == 0:
+            host = torch.empty(0, self.slot_bytes, dtype=torch.uint8)
+            if rmap is not None:
+                self._rowmaps[layer_key] = rmap
+            self._layers[layer_key] = host
+            return
+
+        buf: _RegisteredBuffer | None = None
+        if self._pinned and _EXACT_PIN and torch.cuda.is_available():
+            buf = _RegisteredBuffer(
+                n_rows * self.slot_bytes, defer_register=True)
+            host = buf.tensor.view(n_rows, self.slot_bytes)
+        else:
+            host = torch.empty(
+                n_rows, self.slot_bytes, dtype=torch.uint8,
+                pin_memory=self._pinned)
+
+        fds: list[int] = []
+        host_mv = memoryview(host.numpy().reshape(-1))
+        try:
+            part_specs: list[tuple[int, int, int]] = []
+            off = 0
+            for path, pbytes in zip(files, part_row_bytes):
+                fd = os.open(path, os.O_RDONLY)
+                fds.append(fd)
+                st_size = os.fstat(fd).st_size
+                expected = n_experts * pbytes
+                if st_size != expected:
+                    raise ValueError(
+                        f"planes file {path} size {st_size} != expected "
+                        f"{expected}")
+                part_specs.append((fd, off, pbytes))
+                off += pbytes
+
+            slot_bytes = self.slot_bytes
+
+            def _read_chunk(start_row: int, end_row: int) -> None:
+                for row_idx in range(start_row, end_row):
+                    ei = target_experts[row_idx]
+                    row_base = row_idx * slot_bytes
+                    for fd, p_off, pbytes in part_specs:
+                        dst_base = row_base + p_off
+                        file_off = ei * pbytes
+                        got = 0
+                        while got < pbytes:
+                            n = os.preadv(
+                                fd,
+                                (host_mv[dst_base + got:dst_base + pbytes],),
+                                file_off + got,
+                            )
+                            if n <= 0:
+                                raise EOFError(
+                                    f"short read at offset {file_off + got}: "
+                                    f"got {got}/{pbytes} B")
+                            got += n
+
+            load_threads = max(
+                int(os.getenv("VLLM_MOE_W2_LOAD_THREADS", "8")), 1)
+            n_workers = min(load_threads, n_rows)
+            if n_workers <= 1:
+                _read_chunk(0, n_rows)
+            else:
+                step = (n_rows + n_workers - 1) // n_workers
+                ranges = [
+                    (i, min(i + step, n_rows))
+                    for i in range(0, n_rows, step)
+                ]
+                with ThreadPoolExecutor(max_workers=len(ranges)) as ex:
+                    futs = [
+                        ex.submit(_read_chunk, s, e) for s, e in ranges
+                    ]
+                    for fut in futs:
+                        fut.result()
+
+            for fd in fds:
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
+        finally:
+            host_mv.release()
+            for fd in fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        if buf is not None:
+            buf.register()
+            self._bufs.append(buf)
+        if rmap is not None:
+            self._rowmaps[layer_key] = rmap
         self._layers[layer_key] = host
 
     def rows_for(self, pairs, scan: bool = False) -> list[torch.Tensor]:

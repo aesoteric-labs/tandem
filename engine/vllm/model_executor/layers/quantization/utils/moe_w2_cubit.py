@@ -2542,14 +2542,72 @@ def _consume_planes_cache(layer, layer_key: int, dev,
     vq_fp4 = tier is not None and vq_enabled() and layer_key not in tier._store
     fp4_from_cache = (tier is not None and layer_key not in tier._store
                       and not vq_fp4)
-    cached = planes_cache.try_load(lidx, planes_cache.expected_sizes(
-        E, N13, K13, N2, K2, want_fp4=fp4_from_cache))
+    from vllm.model_executor.layers.quantization.utils import (
+        moe_w2_delta, moe_w2_store)
+    exp = planes_cache.expected_sizes(
+        E, N13, K13, N2, K2, want_fp4=fp4_from_cache)
+
+    # Fast path for host-staged base cache (PinnedHostStore): read the 4
+    # plane files straight into the pinned host tensor via multi-threaded
+    # os.preadv, skipping the 3.31 GiB/layer pageable buffer, the
+    # CPU->GPU->CPU PCIe bounce, and foreign-expert reads under EP.
+    if (moe_w2_delta.base_enabled()
+            and lidx not in _RESIDENT_LAYERS
+            and not moe_w2_delta.base_files_enabled()
+            and not fp4_from_cache
+            and os.getenv("VLLM_MOE_W2_BASE_FROM_FP4", "0") != "1"
+            and os.getenv("VLLM_MOE_W2_BASE_NULL", "0") != "1"
+            and os.getenv("VLLM_MOE_W2_DIRECT_PLANES_LOAD", "1") == "1"
+            and hasattr(os, "preadv")
+            and planes_cache.cache_has_layer(lidx, exp)):
+        c13len = exp["planes13"] // E
+        s13len = exp["sc13"] // E
+        c2len = exp["planes2"] // E
+        s2len = exp["sc2"] // E
+        btier = moe_w2_delta.get_base_tier(
+            _layer_cutoff() + 1, E, dev,
+            w13_bytes=c13len + s13len, w2_bytes=c2len + s2len)
+        if isinstance(btier._store, moe_w2_store.PinnedHostStore):
+            owned = (
+                [e for e in range(E) if moe_w2_ep.local(e)]
+                if moe_w2_ep.active()
+                and os.getenv("VLLM_MOE_W2_BASE_EP_COMPACT", "1") == "1"
+                else None
+            )
+            try:
+                btier._store.add_layer_from_files(
+                    layer_key,
+                    planes_cache.layer_files(lidx),
+                    (c13len, s13len, c2len, s2len),
+                    n_experts=E,
+                    owned=owned,
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    "moe_w2: direct planes load failed for layer %d (%s) — "
+                    "falling back to staged load", lidx, e)
+            else:
+                if vq_fp4:
+                    _stage_fp4_static(
+                        tier, layer, layer_key, dev, E, N13, K13, N2, K2)
+                _register_base_layer(
+                    layer, layer_key, dev, c13len, s13len, c2len, s2len,
+                    N13, K13, N2, K2, E, lidx, btier,
+                    ("w13_weight", "w13_weight_scale", "w2_weight",
+                     "w2_weight_scale"),
+                    direct=True,
+                )
+                logger.info("moe_w2: layer %d planes from cache (direct)",
+                            lidx)
+                return True
+
+    cached = planes_cache.try_load(lidx, exp)
     if cached is None:
         return False
-    from vllm.model_executor.layers.quantization.utils import moe_w2_delta
-    # planes-file base store: sections stay on the host (file-backed), the
-    # store copies only the hot rows
-    pdev = (torch.device("cpu") if moe_w2_delta.base_files_enabled()
+    # Base-cache layers are staged into host stores (PinnedHostStore,
+    # PlanesFileStore, MmapPackStore); keep their planes on CPU instead of
+    # bouncing 132+ GiB CPU->GPU->CPU across PCIe.
+    pdev = (torch.device("cpu") if moe_w2_delta.base_enabled()
             and lidx not in _RESIDENT_LAYERS else dev)
     planes13 = cached["planes13"].view(E, -1).to(pdev)
     sc13 = cached["sc13"].view(E, -1).to(pdev)
@@ -2712,6 +2770,36 @@ def build_layer_planes_nvfp4(layer, layer_key: int) -> None:
                    "w2_weight_scale"))
 
 
+def _register_base_layer(layer, layer_key: int, dev,
+                         c13len: int, s13len: int, c2len: int, s2len: int,
+                         N13: int, K13: int, N2: int, K2: int, E: int,
+                         tl_idx: int | None, btier, param_names,
+                         direct: bool = False) -> None:
+    contract = _layer_contract(layer)
+    _LAYERS[layer_key] = dict(
+        N13=N13, K13=K13, N2=N2, K2=K2, E=E, base=True, tl_idx=tl_idx,
+        off_s13=c13len, off_c2=c13len + s13len,
+        off_s2=c13len + s13len + c2len,
+        # FP4 need-pool slot sections — read by the base+delta desc
+        # kernel when the FP4 tier coexists.
+        **_off4(c13len, c2len),
+        **contract,
+    )
+    stub = torch.empty(0, dtype=torch.uint8, device=dev)
+    for name in param_names:
+        layer.register_parameter(
+            name, torch.nn.Parameter(stub, requires_grad=False))
+    stored_rows = (len(btier._store._layers[layer_key])
+                   if hasattr(btier._store, "_layers")
+                   and layer_key in btier._store._layers else E)
+    suffix = ", direct" if direct else ""
+    logger.info("moe_w2: layer %d planes HOST-staged (base cache, "
+                "%.2f GiB pinned%s)", layer_key,
+                0.0 if btier._cvt is not None
+                else stored_rows * btier.slot_bytes / 2**30,
+                suffix)
+
+
 def _finish_layer(layer, layer_key, dev, planes13, sc13, planes2, sc2,
                   N13, K13, N2, K2, E, param_names) -> None:
     from vllm.model_executor.layers.quantization.utils import moe_w2_delta
@@ -2775,24 +2863,11 @@ def _finish_layer(layer, layer_key, dev, planes13, sc13, planes2, sc2,
                 kw = dict(owned=[e for e in range(E) if moe_w2_ep.local(e)])
             btier.add_layer_host_sections(
                 layer_key, (planes13, sc13), (planes2, sc2), **kw)
-        _LAYERS[layer_key] = dict(
-            N13=N13, K13=K13, N2=N2, K2=K2, E=E, base=True, tl_idx=_tl,
-            off_s13=c13len, off_c2=c13len + s13len,
-            off_s2=c13len + s13len + c2len,
-            # FP4 need-pool slot sections — read by the base+delta desc
-            # kernel when the FP4 tier coexists.
-            **_off4(c13len, c2len),
-            **contract,
-        )
         del planes13, sc13, planes2, sc2
-        stub = torch.empty(0, dtype=torch.uint8, device=dev)
-        for name in param_names:
-            layer.register_parameter(
-                name, torch.nn.Parameter(stub, requires_grad=False))
-        logger.info("moe_w2: layer %d planes HOST-staged (base cache, "
-                    "%.2f GiB pinned)", layer_key,
-                    0.0 if btier._cvt is not None
-                    else E * btier.slot_bytes / 2**30)
+        _register_base_layer(
+            layer, layer_key, dev, c13len, s13len, c2len, s2len,
+            N13, K13, N2, K2, E, _tl, btier, param_names,
+        )
         return
 
     if not pinned:
