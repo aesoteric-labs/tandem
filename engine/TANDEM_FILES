@@ -73,6 +73,7 @@ vllm/models/deepseek_v41/common/ops/indexer_k_store.py
 vllm/models/deepseek_v41/compressor.py
 vllm/models/deepseek_v41/nvidia/engram.py
 vllm/models/deepseek_v41/nvidia/model.py
+vllm/models/deepseek_v41/nvidia/model_state.py
 vllm/models/deepseek_v41/nvidia/ops/o_proj.py
 vllm/models/deepseek_v41/nvidia/ops/w8a16_wo_a.py
 vllm/multimodal/inputs.py
