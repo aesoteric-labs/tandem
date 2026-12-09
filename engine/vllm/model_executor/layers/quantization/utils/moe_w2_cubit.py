@@ -405,10 +405,13 @@ _QUANT_GATHER = os.getenv("VLLM_MOE_W2_QUANT_GATHER", "1") == "1"
 
 
 @functools.cache
-def _triton_e4m3() -> bool:
-    """Triton has e4m3 (fp8e4nv) only on SM89+: on SM86 the two fused
-    Triton quant launches above fall back to the torch quant (0.2.4 path)."""
-    return torch.cuda.get_device_capability() >= (8, 9)
+def _triton_e4m3(dev_idx: int | None = None) -> bool:
+    """True when the device supports native Triton fp8e4nv (SM89+).
+    On SM80/SM86 the fused quant kernels use bit-exact software E4M3FN
+    conversion (_f32_to_e4m3fn_u8) instead."""
+    cap = (torch.cuda.get_device_capability()
+           if dev_idx is None else torch.cuda.get_device_capability(dev_idx))
+    return cap >= (8, 9)
 # EVAL ONLY (precision study PR2): run each expert GEMM VLLM_EVAL_A_PASSES
 # times, every pass on the e4m3 rounding residual of the previous ones, and
 # sum the outputs: 2 passes ~ 6-7 mantissa bits of activation, an A16-like
@@ -3208,9 +3211,33 @@ def _ceil_pow2(x):
 
 
 @triton.jit
+def _f32_to_e4m3fn_u8(x):
+    # Bit-exact IEEE round-to-nearest-even FP32 -> E4M3FN (uint8) for SM80/86
+    # where Triton lacks native fp8e4nv (cvt.rn.satfinite.e4m3x2.f32).
+    # Matches PyTorch float8_e4m3fn / CUDA satfinite: finite overflow clamps to
+    # +-448.0 (0x7E/0xFE), NaN maps to 0x7F/0xFF, and subnormals round at ULP
+    # 2^-9 via exact FP32 magic addition (+2^14 = 16384.0) with no double
+    # rounding (including subnormal-to-normal carry 0x08).
+    u = x.to(tl.uint32, bitcast=True)
+    sign = (u >> 24) & 0x80
+    ax = u & 0x7FFFFFFF
+    is_nan = ax > 0x7F800000
+    is_ovf = (ax >= 0x43E00000) & (~is_nan)
+    abs_f = ax.to(tl.float32, bitcast=True)
+    sub_u = (abs_f + 16384.0).to(tl.uint32, bitcast=True) - 0x46800000
+    lsb = (ax >> 20) & 1
+    norm_u = ((ax - (120 << 23)) + 0x7FFFF + lsb) >> 20
+    mag = tl.where(ax < 0x3C800000, sub_u, norm_u)
+    mag = tl.where(is_ovf, 0x7E, mag)
+    mag = tl.where(is_nan, 0x7F, mag)
+    return (sign | mag).to(tl.uint8)
+
+
+@triton.jit
 def _quant_gather_kernel(sorted_ids_ptr, x_ptr, a1_ptr, as1_ptr, n_routes,
                          top_k, K, x_stride, eps, fp8_max,
-                         GROUPS: tl.constexpr, UE8M0: tl.constexpr = False):
+                         GROUPS: tl.constexpr, UE8M0: tl.constexpr = False,
+                         SW_E4M3: tl.constexpr = False):
     # _quant_a32(x) (group 32, per_token_group_fp8_quant's rounding) +
     # _gather_a_kernel in one launch: each slot quantizes its token's row
     # straight into a1/as1; filler slots get the zero pad row (q 0, scale 0)
@@ -3231,11 +3258,26 @@ def _quant_gather_kernel(sorted_ids_ptr, x_ptr, a1_ptr, as1_ptr, n_routes,
         q = tl.math.div_rn(v2, tl.broadcast_to(ys[:, None], (GROUPS, 32)))
         q = tl.minimum(tl.maximum(q, -fp8_max), fp8_max)
         q = tl.reshape(q, (GROUPS * 32,))
-        tl.store(a1_ptr + s.to(tl.int64) * K + h,
-                 q.to(a1_ptr.dtype.element_ty), mask=mk)
+        if SW_E4M3:
+            tl.store(a1_ptr + s.to(tl.int64) * K + h,
+                     _f32_to_e4m3fn_u8(q), mask=mk)
+        else:
+            tl.store(a1_ptr + s.to(tl.int64) * K + h,
+                     q.to(a1_ptr.dtype.element_ty), mask=mk)
         g = c0 // 32 + tl.arange(0, GROUPS)
         tl.store(as1_ptr + s.to(tl.int64) * (K // 32) + g,
                  tl.where(live, ys, 0.0), mask=g < K // 32)
+
+
+def _quant_gather(sorted_ids, x, a1, as1, n_routes: int, top_k: int,
+                  K: int, eps: float = 1e-10) -> None:
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        get_fp8_min_max)
+    sw = not _triton_e4m3(a1.device.index)
+    _quant_gather_kernel[(sorted_ids.numel(),)](
+        sorted_ids, x, a1.view(torch.uint8) if sw else a1, as1,
+        n_routes, top_k, K, x.stride(0), eps, get_fp8_min_max()[1],
+        GROUPS=32, UE8M0=_A32_UE8M0, SW_E4M3=sw, num_warps=4)
 
 
 @triton.jit
@@ -3379,7 +3421,8 @@ def _silu_and_mul_clamp_fp32_kernel(
 @triton.jit
 def _silu_clamp_quant_kernel(input_ptr, q_ptr, s_ptr, hidden, input_stride,
                              q_stride, s_stride, limit, eps, fp8_max,
-                             GROUPS: tl.constexpr, UE8M0: tl.constexpr = False):
+                             GROUPS: tl.constexpr, UE8M0: tl.constexpr = False,
+                             SW_E4M3: tl.constexpr = False):
     # _silu_and_mul_clamp_fp32 (bf16 product) + the group-32 e4m3 quant of
     # per_token_group_fp8_quant in one launch: same ops, same rounding
     # (IEEE div for the scale and the quotient), no act round trip
@@ -3402,8 +3445,11 @@ def _silu_clamp_quant_kernel(input_ptr, q_ptr, s_ptr, hidden, input_stride,
     q = tl.math.div_rn(v2, tl.broadcast_to(ys[:, None], (GROUPS, 32)))
     q = tl.minimum(tl.maximum(q, -fp8_max), fp8_max)
     q = tl.reshape(q, (GROUPS * 32,))
-    tl.store(q_ptr + row * q_stride + h, q.to(q_ptr.dtype.element_ty),
-             mask=mask)
+    if SW_E4M3:
+        tl.store(q_ptr + row * q_stride + h, _f32_to_e4m3fn_u8(q), mask=mask)
+    else:
+        tl.store(q_ptr + row * q_stride + h, q.to(q_ptr.dtype.element_ty),
+                 mask=mask)
     g = tl.program_id(1) * GROUPS + tl.arange(0, GROUPS)
     tl.store(s_ptr + row * s_stride + g, ys, mask=g < hidden // 32)
 
@@ -3413,10 +3459,12 @@ def _silu_clamp_quant(input_, out_q, out_s, limit) -> None:
         get_fp8_min_max)
     rows, twice_hidden = input_.shape
     hidden = twice_hidden // 2
+    sw = not _triton_e4m3(out_q.device.index)
     _silu_clamp_quant_kernel[(rows, triton.cdiv(hidden, 256))](
-        input_, out_q, out_s, hidden, input_.stride(0), out_q.stride(0),
-        out_s.stride(0), limit, 1e-10, get_fp8_min_max()[1], GROUPS=8,
-        UE8M0=_A32_UE8M0, num_warps=4)
+        input_, out_q.view(torch.uint8) if sw else out_q, out_s, hidden,
+        input_.stride(0), out_q.stride(0), out_s.stride(0), limit, 1e-10,
+        get_fp8_min_max()[1], GROUPS=8, UE8M0=_A32_UE8M0, SW_E4M3=sw,
+        num_warps=4)
 
 
 def _silu_and_mul_clamp_fp32(
@@ -5334,7 +5382,10 @@ def _moe_w2_forward_timed(
     # pad row for filler slots.
     xq = ws["xq"]
     pad_row = xq.shape[0] - 1
-    qgather = (fused_prep and _QUANT_GATHER and _triton_e4m3() and _G1 == 32 and _A32_DIRECT
+    qgather = (fused_prep and _QUANT_GATHER
+               and (_triton_e4m3(dev.index)
+                    or ws["a1"].dtype == torch.float8_e4m3fn)
+               and _G1 == 32 and _A32_DIRECT
                and _EVAL_A_PASSES <= 1
                and st["K13"] % 32 == 0 and x.stride(1) == 1)
     if not qgather:
@@ -5346,12 +5397,8 @@ def _moe_w2_forward_timed(
     if qgather:
         # one launch: quantize each slot's token row straight into a1/as1
         # (xq/xs are not written; nothing reads them on this path)
-        from vllm.model_executor.layers.quantization.utils.fp8_utils import (
-            get_fp8_min_max)
-        _quant_gather_kernel[(slots,)](
-            sorted_ids, x, ws["a1"], ws["as1"], T * top_k, top_k, st["K13"],
-            x.stride(0), 1e-10, get_fp8_min_max()[1], GROUPS=32,
-            UE8M0=_A32_UE8M0, num_warps=4)
+        _quant_gather(sorted_ids, x, ws["a1"], ws["as1"], T * top_k, top_k,
+                      st["K13"])
     elif fused_prep and st["K13"] % 4 == 0:
         _gather_a_kernel[(slots,)](
             sorted_ids, xq.view(torch.int32), ws["xs"],
@@ -5810,7 +5857,10 @@ def _moe_w2_forward_timed(
                             float(r.float().norm() / x.float().norm()))
         ws["c13"][:slots].copy_(acc)
     act = ws["act"][:slots]
-    if (_SILU_QUANT and _triton_e4m3() and st.get("swiglu_limit") is not None
+    if (_SILU_QUANT
+            and (_triton_e4m3(dev.index)
+                 or ws["a2"].dtype == torch.float8_e4m3fn)
+            and st.get("swiglu_limit") is not None
             and _SWIGLU_CLAMP_FP32 and _G2 == 32
             and st["K2"] % 32 == 0 and not _apass):
         # one launch: clamped SiLU*up (bf16) + group-32 e4m3 quant

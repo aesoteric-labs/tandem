@@ -849,7 +849,8 @@ def _arm_helper(btier, keys, st, H, I, lim, vq) -> None:
     if not _S.g_eng:
         raise RuntimeError("helper GPU engine: libcuda symbols missing")
     if dyn:
-        _S.g_dyn = _DynHelper(btier, keys, hlp, fb)
+        rank_entries = moe_w2_helper._rank_entries(keys, E)
+        _S.g_dyn = _DynHelper(btier, keys, hlp, fb, rank_entries=rank_entries)
     logger.info("moe_w2 helper warm set: %d experts %s (%.1f GiB), per "
                 "layer %d..%d", sum(len(x) for x in sets),
                 ("owned, every other of the top ranks (alt split)"
@@ -1043,37 +1044,84 @@ class _DynHelper:
     evict = clear g_own, then free the row once the step counter shows
     every step that could have snapshotted the old bit has finished."""
 
-    def __init__(self, btier, keys, hlp, fb):
+    def __init__(self, btier, keys, hlp, fb, rank_entries=None,
+                 start_thread: bool = True):
         import threading
 
         import numpy as np
         self.np = np
         self.bt, self.keys, self.h = btier, list(keys), hlp
+        self.keys_np = np.asarray(self.keys, dtype=np.intp)
         n, E = _S.g_own.shape
         self.n, self.E = n, E
         self.own = _S.g_own.numpy()
         self.never = np.zeros((n, E), bool)
         self.never[np.arange(n), np.asarray(fb)] = True
         self.score = np.zeros((n, E))
+        # Static priority tie-breaker for equal scores (lower = higher priority):
+        # global package ranking if supplied, else deterministic (layer, expert).
+        base_rank = (np.arange(n * E, dtype=np.int64).reshape(n, E) + (n * E))
+        if rank_entries is not None:
+            k2i = {k: i for i, k in enumerate(self.keys)}
+            for pos, entry in enumerate(rank_entries):
+                li, ei = (entry[1], entry[2]) if len(entry) >= 3 else entry
+                idx = k2i.get(li)
+                if idx is not None and 0 <= ei < E:
+                    base_rank[idx, ei] = pos
+        self.rank = base_rank
         self.cnt_h = torch.zeros((n, E), dtype=torch.int32, pin_memory=True)
         self.last = np.zeros((n, E), np.int64)
         self.pending = []           # (seq to wait for, layer idx, expert)
         self.busy = np.zeros((n, E), bool)
         self.fill = int(os.getenv("VLLM_MOE_W2_HELPER_FILL", "16"))
+        self.backfill = int(os.getenv("VLLM_MOE_W2_HELPER_BACKFILL",
+                                      str(max(self.fill, 16))))
         self.margin = float(os.getenv("VLLM_MOE_W2_HELPER_MARGIN", "1.25"))
         self.half = float(os.getenv("VLLM_MOE_W2_DELTA_DECAY_S", "30"))
         self.yield_ = os.getenv("VLLM_MOE_W2_HELPER_YIELD", "1") == "1"
         self.period = float(os.getenv("VLLM_MOE_W2_HELPER_PERIOD_MS", "10")) / 1e3
         self.loads = self.evicts = self.yields = self.cold_skips = 0
+        self.backfills = 0
         self.side = torch.cuda.Stream(device=btier.dev)
         self.ev = torch.cuda.Event()
         rm = getattr(btier._store, "_rowmaps", None)
         # all experts pinned (no RAM_GB): no row maps; tensor parallel: -1 =
         # another rank's expert (never a candidate here)
         self.rowmaps = [rm.get(k) if rm else None for k in self.keys]
-        self.th = threading.Thread(target=self._loop, name="moe_w2_dynhelper",
-                                   daemon=True)
-        self.th.start()
+        rmap_ok = np.ones((n, E), dtype=bool)
+        for i, rmap in enumerate(self.rowmaps):
+            if rmap is not None:
+                rmap_ok[i] = np.asarray(rmap) >= 0
+        self.rmap_ok = rmap_ok
+        self.th = None
+        if start_thread:
+            self.th = threading.Thread(target=self._loop, name="moe_w2_dynhelper",
+                                       daemon=True)
+            self.th.start()
+
+    def _main_resident_mask(self):
+        """Snapshot [n, E] bool of experts held in NON-TRANSIENT main-GPU
+        slots under bt._lock. Prefill staging-ring slots (_transient[slot])
+        are excluded so transient prefills do not drain the helper GPU."""
+        np = self.np
+        bt = self.bt
+        lock = getattr(bt, "_lock", None)
+        if lock is not None:
+            with lock:
+                slots = bt._mirror.numpy()[self.keys_np].copy()
+                tr_t = getattr(bt, "_transient", None)
+                tr = tr_t.numpy().copy() if tr_t is not None else None
+        else:
+            slots = bt._mirror.numpy()[self.keys_np].copy()
+            tr_t = getattr(bt, "_transient", None)
+            tr = tr_t.numpy().copy() if tr_t is not None else None
+        res = slots >= 0
+        if tr is not None and tr.size > 0:
+            safe = np.where(res, slots, 0)
+            in_range = safe < tr.size
+            safe = np.where(in_range, safe, 0)
+            res &= ~(in_range & tr[safe])
+        return res
 
     def _seq(self) -> int:
         return int(_S.glob[0]) >> 7
@@ -1108,73 +1156,96 @@ class _DynHelper:
         self.score += delta
         seq = self._seq()
         # rows of evicted experts: free once no running step can route there
+        done_ev = []
         keep = []
         for need, i, e in self.pending:
             if seq >= need:
-                self.h.free_rows.append(self.h.unpublish(i, e))
-                self.busy[i, e] = False
+                done_ev.append((i, e))
             else:
                 keep.append((need, i, e))
         self.pending = keep
-        mirror = self.bt._mirror
+        if done_ev:
+            freed = self.h.unpublish_batch(done_ev)
+            self.h.free_rows.extend(freed)
+            for i, e in done_ev:
+                self.busy[i, e] = False
+        main_res = self._main_resident_mask()
         held = self.own != 0
-        # the main pool took it (prefill fills): main wins, the helper lets
-        # go. RH5: 25.8 tok/s against 25.3 with YIELD=0 (3.7x fewer loads,
-        # but the helper then computes routes main holds: wait 16 -> 60 us)
-        for i, k in (enumerate(self.keys) if self.yield_ else ()):
-            row = held[i]
-            if row.any():
-                both = np.flatnonzero(row & (mirror[k].numpy() >= 0))
-                for e in both:
-                    self._evict(i, int(e))
-                    self.yields += 1
-        if not delta.any():
+        # the main pool took it into a permanent (non-transient) slot: main
+        # wins, the helper lets go. Transient prefill staging slots do NOT
+        # trigger yields, preventing prefills from draining the helper pool.
+        if self.yield_:
+            both_i, both_e = np.nonzero(held & main_res)
+            for i, e in zip(both_i.tolist(), both_e.tolist()):
+                self._evict(i, e)
+                self.yields += 1
+        has_delta = bool(delta.any())
+        has_free = len(self.h.free_rows) > 0 and self.backfill > 0
+        if not has_delta and not has_free:
             return
         held = self.own != 0
-        cand = (delta > 0) & ~held & ~self.never & ~self.busy
-        for i, k in enumerate(self.keys):
-            if cand[i].any():
-                cand[i] &= mirror[k].numpy() < 0
-        ci, ce = np.nonzero(cand)
-        if ci.size == 0:
+        base_elig = ~held & ~self.never & ~self.busy & ~main_res
+        adm_pairs = []
+        n_backfill = 0
+        if has_delta:
+            cand = (delta > 0) & base_elig
+            ci, ce = np.nonzero(cand)
+            if ci.size > 0:
+                order = np.lexsort(
+                    (self.rank[ci, ce], -self.score[ci, ce]))[:self.fill]
+                ci, ce = ci[order], ce[order]
+                # evict the coldest held experts the candidates beat
+                hs = np.where(held & ~self.busy, self.score, np.inf)
+                # rows already on their way back count as free
+                need = max(
+                    0, len(ci) - len(self.h.free_rows) - len(self.pending))
+                if need:
+                    flat = np.argpartition(
+                        hs.ravel(), min(need, hs.size - 1))[:need]
+                    vic = sorted(flat, key=lambda f: hs.ravel()[f])
+                    best = sorted(self.score[ci, ce], reverse=True)
+                    for f, sc in zip(vic, best):
+                        vs = hs.ravel()[f]
+                        if not np.isfinite(vs) or sc <= vs * self.margin + 1.0:
+                            break
+                        self._evict(*map(int, np.unravel_index(f, hs.shape)))
+                for i, e in zip(ci.tolist(), ce.tolist()):
+                    if len(adm_pairs) >= len(self.h.free_rows):
+                        break
+                    rmap = self.rowmaps[i]
+                    if rmap is not None and rmap[e] < 0:
+                        self.cold_skips += 1  # not pinned: stays a CPU expert
+                        continue
+                    adm_pairs.append((i, e))
+        # Backfill remaining empty helper slots even when delta == 0, without
+        # evicting any held experts and capped by self.backfill per tick.
+        rem_free = len(self.h.free_rows) - len(adm_pairs)
+        bf_budget = min(rem_free, max(0, self.backfill - len(adm_pairs)))
+        if bf_budget > 0:
+            bf_cand = base_elig & self.rmap_ok
+            for i, e in adm_pairs:
+                bf_cand[i, e] = False
+            bi, be = np.nonzero(bf_cand)
+            if bi.size > 0:
+                bf_order = np.lexsort(
+                    (self.rank[bi, be], -self.score[bi, be]))[:bf_budget]
+                for i, e in zip(bi[bf_order].tolist(), be[bf_order].tolist()):
+                    adm_pairs.append((i, e))
+                    n_backfill += 1
+        if not adm_pairs:
             return
-        order = np.argsort(-self.score[ci, ce], kind="stable")[:self.fill]
-        ci, ce = ci[order], ce[order]
-        # evict the coldest held experts the candidates beat
-        hs = np.where(held & ~self.busy, self.score, np.inf)
-        # rows already on their way back count as free
-        need = max(0, len(ci) - len(self.h.free_rows) - len(self.pending))
-        if need:
-            flat = np.argpartition(hs.ravel(), min(need, hs.size - 1))[:need]
-            vic = sorted(flat, key=lambda f: hs.ravel()[f])
-            best = sorted(self.score[ci, ce], reverse=True)
-            for f, sc in zip(vic, best):
-                vs = hs.ravel()[f]
-                if not np.isfinite(vs) or sc <= vs * self.margin + 1.0:
-                    break
-                self._evict(*map(int, np.unravel_index(f, hs.shape)))
-        # admit into free rows
-        adm = []
-        for i, e in zip(ci.tolist(), ce.tolist()):
-            if not self.h.free_rows:
-                break
-            rmap = self.rowmaps[i]
-            if rmap is not None and rmap[e] < 0:
-                self.cold_skips += 1      # not pinned: stays a CPU expert
-                continue
-            adm.append((i, e, self.h.free_rows.pop()))
-        if not adm:
-            return
+        adm = [(i, e, self.h.free_rows.pop()) for i, e in adm_pairs]
         with self.bt._lock:
             rows = self.bt._store.rows_for(
                 [(self.keys[i], e) for i, e, _r in adm])
             for (i, e, r), src in zip(adm, rows):
                 self.h.load_row(r, src)
             self.h.sync_loads()
-        for i, e, r in adm:
-            self.h.publish(i, e, r)
+        self.h.publish_batch(adm)
+        for i, e, _r in adm:
             self.own[i, e] = 1
             self.loads += 1
+        self.backfills += n_backfill
 
     def _evict(self, i: int, e: int) -> None:
         self.own[i, e] = 0
@@ -1186,8 +1257,9 @@ class _DynHelper:
         self.pending.append((self._seq() + 2, i, e))
 
     def kpi(self) -> str:
-        return (f", dynamic: {len(self.h.row_of)} held, {self.loads} loads, "
-                f"{self.evicts} evictions ({self.yields} to the main GPU)"
+        return (f", dynamic: {len(self.h.row_of)} held, {self.loads} loads"
+                + (f" ({self.backfills} backfill)" if self.backfills else "")
+                + f", {self.evicts} evictions ({self.yields} to the main GPU)"
                 + (f", {self.cold_skips} cold skips" if self.cold_skips else ""))
 
 

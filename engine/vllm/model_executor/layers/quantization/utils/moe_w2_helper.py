@@ -310,19 +310,36 @@ class Helper:
     def publish(self, i: int, e: int, row: int) -> None:
         """Map route (layer i, expert e) to its loaded pool row; call after
         sync_loads and before the main side marks e as the helper's."""
-        self.row_of[(i, e)] = row
+        self.publish_batch([(i, e, row)])
+
+    def publish_batch(self, items) -> None:
+        """Map a batch of (layer i, expert e, row) entries to their loaded
+        pool rows with a single fill_stream synchronization."""
+        if not items:
+            return
+        for i, e, row in items:
+            self.row_of[(i, e)] = row
         with torch.cuda.device(self.dev), torch.cuda.stream(self.fill_stream):
-            self.hmap[i][e:e + 1].fill_(row)
+            for i, e, row in items:
+                self.hmap[i][e:e + 1].fill_(row)
         self.fill_stream.synchronize()
 
     def unpublish(self, i: int, e: int) -> int:
         """Unmap (layer i, expert e) -> its row, now free. Only once no
         in-flight step can still route e here."""
-        row = self.row_of.pop((i, e))
+        return self.unpublish_batch([(i, e)])[0]
+
+    def unpublish_batch(self, items) -> list[int]:
+        """Unmap a batch of (layer i, expert e) entries with a single
+        fill_stream synchronization and return their freed pool rows."""
+        if not items:
+            return []
+        rows = [self.row_of.pop((i, e)) for i, e in items]
         with torch.cuda.device(self.dev), torch.cuda.stream(self.fill_stream):
-            self.hmap[i][e:e + 1].fill_(self.pool_rows)
+            for i, e in items:
+                self.hmap[i][e:e + 1].fill_(self.pool_rows)
         self.fill_stream.synchronize()
-        return row
+        return rows
 
     def _body(self, i: int, T: int) -> None:
         S, kc, E = self.S, self.kcap, self.E
@@ -362,15 +379,13 @@ class Helper:
         dev = x.device
         a1 = torch.empty((slots, H), dtype=torch.float8_e4m3fn, device=dev)
         as1 = torch.empty((slots, H // 32), dtype=torch.float32, device=dev)
-        qgather = (cb._QUANT_GATHER and cb._triton_e4m3() and cb._G1 == 32
-                   and cb._A32_DIRECT and H % 32 == 0 and x.stride(1) == 1)
+        qgather = (cb._QUANT_GATHER
+                   and (cb._triton_e4m3(dev.index)
+                        or a1.dtype == torch.float8_e4m3fn)
+                   and cb._G1 == 32 and cb._A32_DIRECT
+                   and H % 32 == 0 and x.stride(1) == 1)
         if qgather:
-            from vllm.model_executor.layers.quantization.utils.fp8_utils import (
-                get_fp8_min_max)
-            cb._quant_gather_kernel[(slots,)](
-                sorted_ids, x, a1, as1, T * kc, kc, H, x.stride(0), 1e-10,
-                get_fp8_min_max()[1], GROUPS=32, UE8M0=cb._A32_UE8M0,
-                num_warps=4)
+            cb._quant_gather(sorted_ids, x, a1, as1, T * kc, kc, H)
         else:
             xq = torch.zeros((T + 1, H), dtype=torch.float8_e4m3fn, device=dev)
             xs = torch.zeros((T + 1, H // 32), dtype=torch.float32, device=dev)
@@ -402,7 +417,10 @@ class Helper:
             H, (H // 32) * 4, 4 * I, I, (I // 32) * 4, 2 * H,
             n_rows, pairs, pairs * 6, 4, BLOCK=256)
         self.fns[("w2", H)](d[0], 2 * I, pairs, None)
-        if (cb._SILU_QUANT and cb._triton_e4m3() and self.limit is not None
+        if (cb._SILU_QUANT
+                and (cb._triton_e4m3(dev.index)
+                     or a2.dtype == torch.float8_e4m3fn)
+                and self.limit is not None
                 and cb._SWIGLU_CLAMP_FP32 and cb._G2 == 32 and I % 32 == 0):
             cb._silu_clamp_quant(c13, a2, as2, self.limit)
         else:
