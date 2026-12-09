@@ -40,7 +40,9 @@ logger = init_logger(__name__)
 
 _ON = os.getenv("VLLM_TANDEM_ENGRAM_FILES", "0") == "1"
 _HDR = 16
-_SPIN = 20_000_000      # ack polls before the GPU gives up (error counted)
+# Ack polls before the GPU gives up (error counted). 100M (~25-50s on PCIe)
+# avoids silent timeouts during large cold network-SSD prefill chunks.
+_SPIN = max(int(os.getenv("VLLM_TANDEM_ENGRAM_SPIN", "100000000")), 1_000_000)
 
 
 def enabled() -> bool:
@@ -113,9 +115,49 @@ def _build():
     lib.ef_create.restype = ctypes.c_void_p
     lib.ef_create.argtypes = ([ctypes.c_int] + [ctypes.c_void_p] * 9
                               + [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int])
+    lib.ef_create_v2.restype = ctypes.c_void_p
+    lib.ef_create_v2.argtypes = ([ctypes.c_int] + [ctypes.c_void_p] * 9
+                                 + [ctypes.c_uint64, ctypes.c_uint64]
+                                 + [ctypes.c_int] * 4)
     lib.ef_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.ef_destroy.argtypes = [ctypes.c_void_p]
     return lib
+
+
+def _available_ram_bytes() -> int:
+    """Best-effort headroom (bytes) respecting cgroup v2 memory.max if present."""
+    avail = None
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    avail = int(line.split()[1]) * 1024
+                    break
+    except OSError:
+        pass
+    try:
+        with open("/sys/fs/cgroup/memory.max", encoding="utf-8") as f:
+            raw = f.read().strip()
+        if raw != "max":
+            cg_max = int(raw)
+            with open("/sys/fs/cgroup/memory.current", encoding="utf-8") as f:
+                cg_cur = int(f.read().strip())
+            cg_free = max(cg_max - cg_cur, 0)
+            avail = cg_free if avail is None else min(avail, cg_free)
+    except (OSError, ValueError):
+        pass
+    return avail or 0
+
+
+def _resolve_lock_scales(scale_bytes: int) -> int:
+    raw = os.getenv("VLLM_TANDEM_ENGRAM_LOCK_SCALES", "auto").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return 0
+    if raw in ("1", "true", "yes", "on"):
+        return 1
+    # Auto: lock scale tables only when at least (scale_bytes + 16 GiB) of
+    # headroom remains so tight-RAM containers never OOM.
+    return 1 if _available_ram_bytes() >= scale_bytes + 16 * 2**30 else 0
 
 
 class _Layer:
@@ -187,7 +229,13 @@ def _start() -> None:
     enc = [(l.files[0].encode(), l.files[2].encode()) for l in ls]
     first = next(iter(ls))
     thr = int(os.getenv("VLLM_TANDEM_ENGRAM_THREADS", "8"))
-    _State.fetch = _State.lib.ef_create(
+    pf_thr = int(os.getenv("VLLM_TANDEM_ENGRAM_PREFILL_THREADS", "64"))
+    preload_scales = int(os.getenv("VLLM_TANDEM_ENGRAM_PRELOAD_SCALES", "1"))
+    total_scale_bytes = sum(l.n_rows * first.ls.shape[1] for l in ls)
+    lock_scales = (
+        _resolve_lock_scales(total_scale_bytes) if preload_scales else 0
+    )
+    _State.fetch = _State.lib.ef_create_v2(
         n, arr(ctypes.c_char_p, [e[0] for e in enc]),
         arr(ctypes.c_int64, [l.files[1] for l in ls]),
         arr(ctypes.c_char_p, [e[1] for e in enc]),
@@ -197,11 +245,14 @@ def _start() -> None:
         arr(ctypes.c_void_p, [l.req.data_ptr() for l in ls]),
         arr(ctypes.c_void_p, [l.lv.data_ptr() for l in ls]),
         arr(ctypes.c_void_p, [l.ls.data_ptr() for l in ls]),
-        first.lv.shape[1], first.ls.shape[1], thr)
+        first.lv.shape[1], first.ls.shape[1], thr, pf_thr,
+        preload_scales, lock_scales)
     if not _State.fetch:
         raise RuntimeError("Engram file fetcher: mapping the tables failed")
     _State.enc = enc            # keep the path bytes alive
-    logger.info("Engram file fetcher started: %d layers, %d threads", n, thr)
+    logger.info("Engram file fetcher started: %d layers, %d decode / %d "
+                "prefill threads, preload_scales=%d lock_scales=%d",
+                n, thr, max(thr, pf_thr), preload_scales, lock_scales)
 
 
 def publish(emb, hash_ids: torch.Tensor) -> None:
