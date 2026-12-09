@@ -465,6 +465,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         *,
         capture_previous_aux: bool = False,
         mega_gate_metadata: MegaGateRoutingMetadata | None = None,
+        skip_ffn: bool = False,
     ) -> tuple[
         torch.Tensor | MoEOutput,
         torch.Tensor,
@@ -595,6 +596,8 @@ class DeepseekV4DecoderLayer(nn.Module):
 
         if mhc_stream is not None:
             torch.cuda.current_stream().wait_stream(mhc_stream)
+        if skip_ffn:
+            return x, residual, post_mix, res_mix, attn_pre, previous_aux
         residual, post_mix, res_mix, x, ffn_pre, _ = mhc_shifted_post_pre(
             x,
             residual,
@@ -802,6 +805,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             )
         else:
             self._mtp_hidden_buffer = None
+        # Set per step by DeepseekV41ModelState.prepare_inputs when a pure-prefill
+        # chunk can exit cleanly right after the last KV-source layer's attention.
+        self._ced_skip_after_layer: int | None = None
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -934,6 +940,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 else None,
             )
 
+        ced_skip_after = self._ced_skip_after_layer
+        self._ced_skip_after_layer = None
+        if ced_skip_after is not None and (
+            not is_forward_context_available()
+            or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+        ):
+            ced_skip_after = None
+
         residual, post_mix, res_mix = None, None, None
         pre_mix: torch.Tensor | None = None
         if not get_pp_group().is_first_rank:
@@ -946,6 +960,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             islice(self.layers, self.start_layer, self.end_layer),
             start=self.start_layer,
         ):
+            stop_here = ced_skip_after is not None and idx == ced_skip_after
             hidden_states, residual, post_mix, res_mix, pre_mix, previous_aux = layer(
                 hidden_states,
                 positions,
@@ -958,12 +973,32 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 engram_mask,
                 capture_previous_aux=idx in self.aux_hidden_state_layers,
                 mega_gate_metadata=mega_gate_metadata,
+                skip_ffn=stop_here,
             )
             if previous_aux is not None:
                 # idx is the one-based id of the layer whose post this is.
                 if self.use_sequence_parallel:
                     previous_aux = sp_all_gather(previous_aux)[:full_num_tokens]
                 aux_hidden_by_layer[idx] = previous_aux
+            if stop_here:
+                # All global compressed KV caches and indexer K caches are written by
+                # layer `ced_skip_after`'s attention; layers after it only touch SWA
+                # and logits, which are unused for this non-final prefill chunk.
+                out_dtype = (
+                    hidden_states.dtype
+                    if isinstance(hidden_states, torch.Tensor)
+                    else residual.dtype
+                )
+                out_dev = (
+                    hidden_states.device
+                    if isinstance(hidden_states, torch.Tensor)
+                    else residual.device
+                )
+                return torch.zeros(
+                    (full_num_tokens, self.config.hidden_size),
+                    dtype=out_dtype,
+                    device=out_dev,
+                )
         # Without a successor boundary, the last layer finalized its own MoE.
         assert isinstance(hidden_states, torch.Tensor)
         if layer is not None:
