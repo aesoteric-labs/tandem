@@ -466,7 +466,8 @@ inline void gemv_vq(const uint8_t* plane, const uint8_t* sc, int K, int nb,
 
 inline void gemv_tokens_vq(const uint8_t* plane, const uint8_t* sc, int K, int nb,
                            const ActQ* const* a, float* const* y, int n,
-                           const uint8_t* tab, float cs) {
+                           const uint8_t* tab, float cs, int vqmode = 0) {
+  (void)vqmode;
   for (int i = 0; i < n; i += 4) {
     switch (n - i < 4 ? n - i : 4) {
       case 1: gemv_vq<1, VQ_CP1>(plane, sc, K, nb, a + i, y + i, tab, cs); break;
@@ -831,26 +832,45 @@ inline void bf16_64(const uint16_t* s, float* xf) {
   }
 }
 // ---- vector codes, AVX2 (layout as in the AVX-512 branch). The table is
-// kept as signed int8 (w * 16, the XOR undone in w2e_vq); per (row, k32)
-// four 8-byte patterns load into one register, the code signs negate them,
-// and maddubs(|w|, sign(a, w)) dots them with natural-order int8
-// activations (|w| <= 127, so the pair sums cannot saturate). The int32
-// lanes of the 8 row groups reduce with hadd to one vector of 8 rows,
-// scaled once per (kb, k32).
+// kept as sign-magnitude bytes (bit 7 = sign, bits 0..6 = |w| <= 127; built in
+// w2e_vq from the XOR-0x80 signed table); per (row, k32) four 8-byte patterns
+// load into one register, |w| comes straight from the table without depending
+// on the code sign mask, and maddubs(|w|, sign(a, eff_sign)) dots them with
+// natural-order int8 activations (|w| <= 127, so the pair sums cannot
+// saturate). The int32 lanes of the 8 row groups reduce with hadd to one
+// vector of 8 rows, scaled once per (kb, k32).
 #define W2E_VQ 1
 #define W2E_VQ_SIGNED_TAB 1
 constexpr int VQ_KMAX = 8192;
 
-inline __m256i parity16(__m256i s, __m256i one16) {
-  s = _mm256_xor_si256(s, _mm256_srli_epi16(s, 4));
-  s = _mm256_xor_si256(s, _mm256_srli_epi16(s, 2));
-  s = _mm256_xor_si256(s, _mm256_srli_epi16(s, 1));
-  return _mm256_and_si256(s, one16);
+// Convert XOR-0x80 signed int8 table ([-127..127]) to sign-magnitude bytes
+// (bit 7 = sign, bits 0..6 = |w|), returning the fastest exact kernel mode:
+//   0: all entries >= 0 (aw = S directly, sign = M | 1)
+//   1: has negative entries, none == -127 (aw = S & 0x7f, sign = S ^ M)
+//   2: contains -127 (aw = S & 0x7f, sign = S ^ (M & 0x80))
+inline int vq_prepare_sm_tab(uint8_t* dst, const uint8_t* src, size_t n) {
+  bool has_neg = false, has_m127 = false;
+  for (size_t i = 0; i < n; i++) {
+    int8_t w = (int8_t)(src[i] ^ 0x80);
+    if (w < 0) {
+      has_neg = true;
+      int mag = -(int)w;
+      if (mag >= 127) {
+        mag = 127;
+        has_m127 = true;
+      }
+      dst[i] = (uint8_t)(0x80 | mag);
+    } else {
+      dst[i] = (uint8_t)w;
+    }
+  }
+  return !has_neg ? 0 : (!has_m127 ? 1 : 2);
 }
 
 struct VQConsts {
   __m256i sgsel[4];     // (r, h): sign byte of group t -> qword t
   __m256i bitsel;
+  __m256i par_lut;      // nibble parity -> 0x00 / 0x80 (for 8th sign bit)
   VQConsts() {
     alignas(32) uint8_t b[32];
     for (int r = 0; r < 2; r++)
@@ -860,6 +880,8 @@ struct VQConsts {
       }
     for (int i = 0; i < 32; i++) b[i] = (uint8_t)(1 << (i & 7));
     bitsel = _mm256_load_si256((const __m256i*)b);
+    for (int i = 0; i < 32; i++) b[i] = (__builtin_popcount(i & 15) & 1) ? 0x80 : 0x00;
+    par_lut = _mm256_load_si256((const __m256i*)b);
   }
 };
 const VQConsts& VC() { static VQConsts c; return c; }
@@ -928,8 +950,10 @@ inline __m256i hsum8(const __m256i* d) {
 }
 
 // rows [nb*16, nb*16 + 16) of y_t = W x_t for NT tokens; one pass per
-// (r, h), every group decoded once for all NT tokens
-template <int NT>
+// (r, h), every group decoded once for all NT tokens. MODE selects the exact
+// sign-magnitude decode path from vq_prepare_sm_tab (0: non-negative table,
+// 1: signed table without -127, 2: general [-127..127]).
+template <int NT, int MODE>
 inline void gemv_vq(const uint8_t* plane, const uint8_t* sc, int K, int nb,
                     const ActQ* const* a, float* const* y, const uint8_t* tab,
                     float cs) {
@@ -940,6 +964,10 @@ inline void gemv_vq(const uint8_t* plane, const uint8_t* sc, int K, int nb,
   alignas(32) float R[VQ_KMAX / 64 * 32];
   vq_scales(sc + (size_t)nb * (K / 256) * 48, KB, cs, R);
   const __m256i m7f = _mm256_set1_epi16(0x7f), one16 = _mm256_set1_epi16(1);
+  const __m256i m0f = _mm256_set1_epi16(0x0f);
+  const __m256i m7f8 = _mm256_set1_epi8(0x7f);
+  const __m256i m80 = _mm256_set1_epi8((char)0x80);
+  const __m256i one8 = _mm256_set1_epi8(1);
   __m256 acc[NT][4];
   for (int t = 0; t < NT; t++)
     for (int i = 0; i < 4; i++) acc[t][i] = _mm256_setzero_ps();
@@ -951,7 +979,10 @@ inline void gemv_vq(const uint8_t* plane, const uint8_t* sc, int K, int nb,
     for (int g = 0; g < 8; g++) {
       __m256i C = _mm256_loadu_si256((const __m256i*)(blk + 32 * g));
       __m256i s7 = _mm256_and_si256(C, m7f);
-      Sg[g] = _mm256_or_si256(s7, _mm256_slli_epi16(parity16(s7, one16), 7));
+      __m256i par = _mm256_xor_si256(
+          _mm256_shuffle_epi8(v.par_lut, _mm256_and_si256(s7, m0f)),
+          _mm256_shuffle_epi8(v.par_lut, _mm256_srli_epi16(s7, 4)));
+      Sg[g] = _mm256_or_si256(s7, par);
       _mm256_store_si256((__m256i*)ix[g], _mm256_srli_epi16(C, 7));
     }
     for (int rh = 0; rh < 4; rh++) {
@@ -962,14 +993,23 @@ inline void gemv_vq(const uint8_t* plane, const uint8_t* sc, int K, int nb,
       __m256i d[NT][8];
       for (int g = 0; g < 8; g++) {
         const int u = 2 * h + r;
-        __m256i W = _mm256_setr_epi64x((long long)tb[ix[g][u]], (long long)tb[ix[g][4 + u]],
+        __m256i S = _mm256_setr_epi64x((long long)tb[ix[g][u]], (long long)tb[ix[g][4 + u]],
                                        (long long)tb[ix[g][8 + u]], (long long)tb[ix[g][12 + u]]);
         __m256i M = _mm256_shuffle_epi8(Sg[g], v.sgsel[rh]);
         M = _mm256_cmpeq_epi8(_mm256_and_si256(M, v.bitsel), v.bitsel);
-        W = _mm256_sub_epi8(_mm256_xor_si256(W, M), M);
-        __m256i aw = _mm256_abs_epi8(W);
+        __m256i aw, B;
+        if constexpr (MODE == 0) {
+          aw = S;
+          B = _mm256_or_si256(M, one8);
+        } else if constexpr (MODE == 1) {
+          aw = _mm256_and_si256(S, m7f8);
+          B = _mm256_xor_si256(S, M);
+        } else {
+          aw = _mm256_and_si256(S, m7f8);
+          B = _mm256_xor_si256(S, _mm256_and_si256(M, m80));
+        }
         for (int t = 0; t < NT; t++)
-          d[t][g] = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(A[t], W)),
+          d[t][g] = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(A[t], B)),
                                       one16);
       }
       const __m256 Rv = _mm256_load_ps(R + ((size_t)kb * 2 + h) * 16 + 8 * r);
@@ -985,17 +1025,26 @@ inline void gemv_vq(const uint8_t* plane, const uint8_t* sc, int K, int nb,
   }
 }
 
-inline void gemv_tokens_vq(const uint8_t* plane, const uint8_t* sc, int K, int nb,
-                           const ActQ* const* a, float* const* y, int n,
-                           const uint8_t* tab, float cs) {
+template <int MODE>
+inline void gemv_tokens_vq_mode(const uint8_t* plane, const uint8_t* sc, int K, int nb,
+                                const ActQ* const* a, float* const* y, int n,
+                                const uint8_t* tab, float cs) {
   for (int i = 0; i < n; i += 4) {
     switch (n - i < 4 ? n - i : 4) {
-      case 1: gemv_vq<1>(plane, sc, K, nb, a + i, y + i, tab, cs); break;
-      case 2: gemv_vq<2>(plane, sc, K, nb, a + i, y + i, tab, cs); break;
-      case 3: gemv_vq<3>(plane, sc, K, nb, a + i, y + i, tab, cs); break;
-      default: gemv_vq<4>(plane, sc, K, nb, a + i, y + i, tab, cs); break;
+      case 1: gemv_vq<1, MODE>(plane, sc, K, nb, a + i, y + i, tab, cs); break;
+      case 2: gemv_vq<2, MODE>(plane, sc, K, nb, a + i, y + i, tab, cs); break;
+      case 3: gemv_vq<3, MODE>(plane, sc, K, nb, a + i, y + i, tab, cs); break;
+      default: gemv_vq<4, MODE>(plane, sc, K, nb, a + i, y + i, tab, cs); break;
     }
   }
+}
+
+inline void gemv_tokens_vq(const uint8_t* plane, const uint8_t* sc, int K, int nb,
+                           const ActQ* const* a, float* const* y, int n,
+                           const uint8_t* tab, float cs, int vqmode = 0) {
+  if (vqmode == 0) gemv_tokens_vq_mode<0>(plane, sc, K, nb, a, y, n, tab, cs);
+  else if (vqmode == 1) gemv_tokens_vq_mode<1>(plane, sc, K, nb, a, y, n, tab, cs);
+  else gemv_tokens_vq_mode<2>(plane, sc, K, nb, a, y, n, tab, cs);
 }
 
 // ---- FP4 rows, AVX2 (layout as in the AVX-512 branch). Chunk (kb, g) = 64 bytes: S0 = t 0/1 (lane h), S1 =
@@ -1221,10 +1270,11 @@ struct Engine {
   ActQ a1[TMAX];
   std::vector<ActQ> a2;
   float* h = nullptr;
-  // vector codes (w2e_vq): u8 [P][8] pattern table, its scale
+  // vector codes (w2e_vq): u8 [P][8] pattern table, its scale & AVX2 mode
   uint8_t* vqtab = nullptr;
   bool fp4 = false;             // w2e_fp4: rows are FP4-tier slots (gemv_fp4)
   int row_div = 1;              // w2e_row_div: compact EP rows (expert e at row e / W)
+  int vqmode = 0;
   float vqcs = 0.f;
 
   // cold rows (w2e_cold): a layer whose host rows hold only its hot experts
@@ -1425,7 +1475,7 @@ struct Engine {
             o[i] = h + (size_t)(p0 + i) * N13 + nb * 16;
           }
 #ifdef W2E_VQ
-          if (vqtab) { gemv_tokens_vq(ex_row[x], ex_row[x] + off_s13, H, nb, a, o, n, vqtab, vqcs); continue; }
+          if (vqtab) { gemv_tokens_vq(ex_row[x], ex_row[x] + off_s13, H, nb, a, o, n, vqtab, vqcs, vqmode); continue; }
 #endif
           if (fp4) { gemv_tokens_fp4(ex_row[x], ex_row[x] + off_s13, H, nb, a, o, n); continue; }
           gemv_tokens(ex_row[x], ex_row[x] + off_s13, H, nb, a, o, n);
@@ -1441,7 +1491,7 @@ struct Engine {
         }
 #ifdef W2E_VQ
         if (vqtab) {
-          gemv_tokens_vq(ex_row[x], ex_row[x] + off_s13, H, nb, a, o, n, vqtab, vqcs);
+          gemv_tokens_vq(ex_row[x], ex_row[x] + off_s13, H, nb, a, o, n, vqtab, vqcs, vqmode);
           continue;
         }
 #endif
@@ -1465,7 +1515,7 @@ struct Engine {
 #ifdef W2E_VQ
           if (vqtab)
             gemv_tokens_vq(ex_row[x] + off_c2, ex_row[x] + off_s2, I, nb, a, o, n, vqtab,
-                           vqcs);
+                           vqcs, vqmode);
           else
 #endif
           if (fp4) gemv_tokens_fp4(ex_row[x] + off_c2, ex_row[x] + off_s2, I, nb, a, o, n);
@@ -2060,9 +2110,11 @@ int w2e_vq(void* p, const uint8_t* tab, int P, float cs) {
   Engine* e = (Engine*)p;
   if (e->H > VQ_KMAX || e->I > VQ_KMAX || e->H % 256 || e->I % 256) return -2;
   e->vqtab = (uint8_t*)aligned_alloc(64, (size_t)P * 8);
-  memcpy(e->vqtab, tab, (size_t)P * 8);
 #ifdef W2E_VQ_SIGNED_TAB
-  for (size_t i = 0; i < (size_t)P * 8; i++) e->vqtab[i] ^= 0x80;
+  e->vqmode = vq_prepare_sm_tab(e->vqtab, tab, (size_t)P * 8);
+#else
+  memcpy(e->vqtab, tab, (size_t)P * 8);
+  e->vqmode = 0;
 #endif
   e->vqcs = cs;
   return 0;
@@ -2080,11 +2132,12 @@ int w2e_gemv(const uint8_t* plane, const uint8_t* sc, int N, int K, const uint8_
 #ifndef W2E_VQ
   if (tab) return -1;
 #endif
+  int vqmode = 0;
 #ifdef W2E_VQ_SIGNED_TAB
   std::vector<uint8_t> stab;
   if (tab) {
-    stab.assign(tab, tab + 512 * 8);   // a code holds a 9-bit pattern index
-    for (auto& b : stab) b ^= 0x80;
+    stab.resize(512 * 8);   // a code holds a 9-bit pattern index
+    vqmode = vq_prepare_sm_tab(stab.data(), tab, 512 * 8);
     tab = stab.data();
   }
 #endif
@@ -2105,7 +2158,7 @@ int w2e_gemv(const uint8_t* plane, const uint8_t* sc, int N, int K, const uint8_
   }
   for (int nb = 0; nb < N / 16; nb++) {
 #ifdef W2E_VQ
-    if (tab) gemv_tokens_vq(plane, sc, K, nb, ap, op, nt, tab, cs);
+    if (tab) gemv_tokens_vq(plane, sc, K, nb, ap, op, nt, tab, cs, vqmode);
     else
 #endif
     gemv_tokens(plane, sc, K, nb, ap, op, nt);
