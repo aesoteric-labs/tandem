@@ -1,3 +1,5 @@
+vllm/config/speculative.py
+vllm/config/vllm.py
 vllm/distributed/device_communicators/cuda_communicator.py
 vllm/distributed/device_communicators/tandem_car.py
 vllm/engine/arg_utils.py
@@ -50,8 +52,10 @@ vllm/model_executor/layers/quantization/utils/tandem_pkg.py
 vllm/model_executor/layers/quantization/utils/tandem_stats.py
 vllm/model_executor/layers/sparse_attn_indexer.py
 vllm/model_executor/model_loader/ep_weight_filter.py
+vllm/model_executor/models/registry.py
 vllm/model_executor/warmup/jit_warmup_triton_helper.py
 vllm/models/deepseek_v4/attention.py
+vllm/models/deepseek_v4/common/grouped_wo_a.py
 vllm/models/deepseek_v4/common/ops/cache_utils.py
 vllm/models/deepseek_v4/common/ops/fp8_compat.py
 vllm/models/deepseek_v4/common/ops/fused_compress_quant_cache.py
@@ -63,6 +67,7 @@ vllm/models/deepseek_v4/nvidia/model.py
 vllm/models/deepseek_v4/nvidia/ops/o_proj.py
 vllm/models/deepseek_v4/nvidia/ops/triton_ada_fp8_bmm.py
 vllm/models/deepseek_v4/sparse_mla.py
+vllm/models/deepseek_v41/attention.py
 vllm/models/deepseek_v41/common/engram.py
 vllm/models/deepseek_v41/common/engram_e2m1.py
 vllm/models/deepseek_v41/common/engram_files.cpp
@@ -71,9 +76,13 @@ vllm/models/deepseek_v41/common/ops/cache_utils.py
 vllm/models/deepseek_v41/common/ops/fused_compress_quant_cache.py
 vllm/models/deepseek_v41/common/ops/indexer_k_store.py
 vllm/models/deepseek_v41/compressor.py
+vllm/models/deepseek_v41/dfly_config.py
+vllm/models/deepseek_v41/nvidia/dfly.py
+vllm/models/deepseek_v41/nvidia/dfly_speculator.py
 vllm/models/deepseek_v41/nvidia/engram.py
 vllm/models/deepseek_v41/nvidia/model.py
 vllm/models/deepseek_v41/nvidia/model_state.py
+vllm/models/deepseek_v41/nvidia/ops/dfly.py
 vllm/models/deepseek_v41/nvidia/ops/o_proj.py
 vllm/models/deepseek_v41/nvidia/ops/w8a16_wo_a.py
 vllm/multimodal/inputs.py
@@ -101,5 +110,7 @@ vllm/v1/outputs.py
 vllm/v1/request.py
 vllm/v1/tandem_cache_policy.py
 vllm/v1/worker/gpu/model_runner.py
+vllm/v1/worker/gpu/spec_decode/__init__.py
+vllm/v1/worker/gpu/spec_decode/speculator.py
 vllm/v1/worker/gpu_model_runner.py
 vllm/v1/worker/gpu_worker.py

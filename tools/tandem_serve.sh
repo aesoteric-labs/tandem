@@ -52,9 +52,12 @@
 #                         read the rest from the package files (VLLM_TANDEM_RAM_GB)
 #   ENGRAM=files          read Engram rows from the package (or checkpoint) files on demand instead of
 #                         pinning the tables (97 GiB) in RAM (VLLM_TANDEM_ENGRAM_FILES)
-#   SPEC_N=k              DSpark speculative decoding with the drafter in the package (mtp layers), k tokens (0 = off);
-#                         verify steps must fit the decode graphs ((1+k)*NUM_SEQS <= STEP_T), so NUM_SEQS
-#                         defaults to 8/(1+k) (k=3: 2)
+#   SPEC_METHOD=dspark|dfly2
+#                         speculative decoding method (default dspark). For dfly/dfly2, also set
+#                         SPEC_MODEL=<DFly2 checkpoint dir>; SPEC_N defaults to 5 (block_size - 1)
+#   SPEC_MODEL=<dir>      standalone DFly2 draft checkpoint (required when SPEC_METHOD=dfly|dfly2)
+#   SPEC_N=k              speculative tokens (0 = off); verify steps must fit the decode graphs
+#                         ((1+k)*NUM_SEQS <= STEP_T), so NUM_SEQS defaults to STEP_T/(1+k) (k=3: 2; k=5: 1)
 #   STEP_T=N              largest decode step in tokens (seqs x (1+k)) the CUDA graphs cover; default 32 (up to 32
 #                         streams) without a drafter on cards with 48 GB or more, else 8 (smaller cards, or SPEC_N:
 #                         a larger step takes GPU memory from the expert cache)
@@ -88,7 +91,14 @@
 #   VQ_BS=1|0             SM120 VQ modes: block-scaled VQ prefill GEMM + power-of-two activation scales (default 1)
 # Extra arguments go to `vllm serve`.
 set -euo pipefail
-[ "${SPEC_N:-}" = 0 ] && unset SPEC_N   # SPEC_N=0 means no drafter (vLLM rejects num_speculative_tokens=0)
+SPEC_METHOD=${SPEC_METHOD:-dspark}
+SPEC_MODEL=${SPEC_MODEL:-}
+if [ "${SPEC_N:-}" = 0 ]; then
+  unset SPEC_N   # SPEC_N=0 means no drafter (vLLM rejects num_speculative_tokens=0)
+elif [ "$SPEC_METHOD" = dfly ] || [ "$SPEC_METHOD" = dfly2 ]; then
+  SPEC_N=${SPEC_N:-5}
+  [ -n "$SPEC_MODEL" ] || { echo "SPEC_METHOD=$SPEC_METHOD requires SPEC_MODEL=<DFly2 checkpoint dir>" >&2; exit 2; }
+fi
 MODEL=${MODEL:?set MODEL=<Tandem package dir> or the original checkpoint}
 [ -f "$MODEL/config.json" ] || { echo "$MODEL: no config.json" >&2; exit 2; }
 CKPT_ONLY=
@@ -292,10 +302,19 @@ if [ -n "${ALLOW:-}" ]; then
   MW+=(--middleware vllm.entrypoints.serve.middleware.ip_allow.IPAllowMiddleware)
 fi
 
-# decode graphs cover up to STEP_T tokens per step (PREFILL_T); a DSpark verify step is (1+k) tokens per sequence
+# decode graphs cover up to STEP_T tokens per step (PREFILL_T); a verify step is (1+k) tokens per sequence
 NUM_SEQS=${NUM_SEQS:-$(( STEP_T / (1 + ${SPEC_N:-0}) ))}
-CAP=$(for n in 1 2 3 4 5 6 8 12 16 24 32 48 64; do if [ "$n" -le "$STEP_T" ]; then echo -n "$n,"; fi; done)
+CAP=$(for n in 1 2 3 4 5 6 8 12 16 18 24 30 32 36 48 64; do if [ "$n" -le "$STEP_T" ]; then echo -n "$n,"; fi; done)
 CAP="[${CAP%,}]"
+
+SPEC_ARGS=()
+if [ -n "${SPEC_N:-}" ]; then
+  if [ "$SPEC_METHOD" = dfly ] || [ "$SPEC_METHOD" = dfly2 ]; then
+    SPEC_ARGS=(--speculative-config "{\"method\":\"dfly2\",\"model\":\"${SPEC_MODEL}\",\"num_speculative_tokens\":${SPEC_N}}")
+  else
+    SPEC_ARGS=(--speculative-config "{\"method\":\"${SPEC_METHOD}\",\"num_speculative_tokens\":${SPEC_N}}")
+  fi
+fi
 
 if [ "${THINKING:-1}" = 1 ]; then
   CT="{\"thinking\":true,\"reasoning_effort\":\"${REASONING_EFFORT:-low}\"}"
@@ -311,5 +330,5 @@ exec "${ISO[@]}" vllm serve "$MODEL" --served-model-name "${SERVED_NAME:-deepsee
   --max-num-batched-tokens "$CHUNK" --max-num-seqs "$NUM_SEQS" --no-scheduler-reserve-full-isl \
   --default-chat-template-kwargs "$CT" "${TOOL_ARGS[@]}" "${PAR[@]}" \
   --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","custom_ops":["all"],"cudagraph_capture_sizes":'"$CAP"'}' \
-  ${SPEC_N:+--speculative-config "{\"method\":\"dspark\",\"num_speculative_tokens\":${SPEC_N}}"} \
+  "${SPEC_ARGS[@]}" \
   ${HOST:+--host "$HOST"} "${MW[@]}" --port "${PORT:-8000}" "$@"
