@@ -556,7 +556,7 @@ def is_w2_layer(layer_name: str) -> bool:
             and os.getenv("VLLM_MOE_W2_DRAFT", "0") == "1"):
         return False
     name = layer_name or ""
-    if "mtp" in name:
+    if "mtp" in name or name.startswith("dfly.") or ".dfly." in name:
         return False
     import re
     m = re.search(r"\.layers\.(\d+)\.", name)

@@ -316,7 +316,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 )
 
         self.rms_norm_eps = config.rms_norm_eps
-        self.attn = _select_dsv4_attn_cls(vllm_config)(
+        self.attn = self._build_attn(
             vllm_config,
             prefix=f"{prefix}.attn",
             topk_indices_buffer=topk_indices_buffer,
@@ -449,6 +449,22 @@ class DeepseekV4DecoderLayer(nn.Module):
                 dtype=torch.float32,
             ),
             requires_grad=False,
+        )
+
+    def _build_attn(
+        self,
+        vllm_config: VllmConfig,
+        prefix: str,
+        topk_indices_buffer: torch.Tensor | None = None,
+        aux_stream_list: list[torch.cuda.Stream] | None = None,
+        candidate_block_buffer: torch.Tensor | None = None,
+    ) -> nn.Module:
+        return _select_dsv4_attn_cls(vllm_config)(
+            vllm_config,
+            prefix=prefix,
+            topk_indices_buffer=topk_indices_buffer,
+            aux_stream_list=aux_stream_list,
+            candidate_block_buffer=candidate_block_buffer,
         )
 
     def forward(
@@ -794,8 +810,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             self.norm = PPMissingLayer()
 
         spec_config = vllm_config.speculative_config
-        needs_mtp_hidden_states = spec_config is not None and (
-            spec_config.use_eagle() or spec_config.uses_draft_model()
+        needs_mtp_hidden_states = (
+            spec_config is not None
+            and not spec_config.use_dfly()
+            and (spec_config.use_eagle() or spec_config.uses_draft_model())
         )
         if get_pp_group().is_last_rank and needs_mtp_hidden_states:
             self._mtp_hidden_buffer = torch.empty(
