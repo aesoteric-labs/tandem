@@ -1,4 +1,19 @@
-# Tandem-vLLM 0.3.4
+# Tandem-vLLM (Aesoteric Fork)
+
+**A local & single-node inference engine for running DeepSeek-V4.1 on accessible NVIDIA GPUs (Ampere, Hopper, Blackwell) with unified paged KV and RAM-streamed VQ2 experts — part of the inference stack behind [Aesoteric](https://aesoteric.ai).**
+
+This is [Aesoteric Labs'](https://aesoteric.ai) fork of [ewhacc/tandem](https://github.com/ewhacc/tandem) (Tandem-vLLM 0.3.4). In addition to upstream Tandem, this fork adds:
+
+- **Multi-tenant prefix-cache isolation & TTL** (`cache_salt` scoping, opt-out `no_store`, bounded TTL) over vLLM's unified paged MLA KV pool (one shared KV pool dynamically serving concurrent streams up to 1M context).
+- **Faster cold startup & long-context prefill**: direct `os.preadv` VQ2 expert loading into pinned host RAM (no GPU bounce), high-queue-depth sorted/deduplicated disk Engram prefill with preloaded scales, and Layer-20 CED prompt skip on long prefill chunks.
+- **Broad NVIDIA GPU optimization**: reproducible multi-arch Docker image covering `sm_86` (RTX A6000 / 3090), `sm_90` (H200), `sm_100` (B200), and `sm_120` (RTX PRO 6000 / 5090), including fused SM86 FP8 quantization, dynamic helper-GPU backfill, and bit-exact AVX2 `gemv_vq` CPU fallback.
+- **KV cache & scheduler observability** metrics.
+
+> Looking for uncensored local quants? See [huggingface.co/aesoteric](https://huggingface.co/aesoteric). Looking for hosted unrestricted inference? Try [aesoteric.ai](https://aesoteric.ai).
+
+---
+
+## Upstream Overview (Tandem-vLLM 0.3.4)
 
 Run DeepSeek-V4.1-Flash on one or two workstation GPUs. The routed experts live in host RAM as
 2-bit VQ codes, a GPU cache holds the most-used ones, and missed experts are computed by the CPU in parallel
