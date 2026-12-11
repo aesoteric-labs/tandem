@@ -68,8 +68,17 @@ _VQ_SMEM = os.getenv("VLLM_MOE_W2_VQ_SMEM", "1") == "1"
 # make_launchers_bs): ue8m0 scales inside the mma, sqrt2 table for odd
 # half-octave blocks. +30% prefill GEMM; not bit-identical (see moe_w2_vq).
 _VQ_BS = os.getenv("VLLM_MOE_W2_VQ_BS", "0") == "1"
+# VLLM_MOE_W2_VQ_INT8: on f16-dot GPUs (SM80/SM86/SM90/SM100), run VQ prefill
+# GEMMs on INT8 tensor cores (mma.sync.m16n8k32 s8 x s8 -> s32; 4x peak TC rate
+# vs f16->f32 on SM86, 2x on SM90) with NB=16, MT=128 smem weight reuse.
+# Default "auto" enables it on f16-dot GPUs when _VQ_SMEM is on and
+# VLLM_MOE_W2_VQ_SMEM_F16 is not explicitly forced. Set =0 to opt out.
+_VQ_INT8_ENV = os.getenv("VLLM_MOE_W2_VQ_INT8", "auto").lower()
 _vq_table2: torch.Tensor | None = None
-_vqs_meta = {}           # {"rows": n_rows multiple, "mt": tokens per CTA}
+_vq_table_f16: torch.Tensor | None = None
+_vq_table_i8: torch.Tensor | None = None
+_vq_i8_cs: float = 1.0
+_vqs_meta = {}           # {"rows": n_rows multiple, "mt": tokens per CTA, "i8": bool}
 _NTHR = 256                     # NWARP=8 (K>=1024)
 
 
@@ -607,7 +616,7 @@ def _install_vq(ks) -> None:
     (slots with their own UE8M0 scales, staged from the checkpoint by
     _stage_fp4_static); the CPU experts decode the vector codes
     (moe_w2_cpu.w2e_vq)."""
-    global _vq_table, _vq_table2, _afrag_ok
+    global _vq_table, _vq_table2, _vq_table_f16, _vq_table_i8, _vq_i8_cs, _afrag_ok
     if not vq_enabled():
         return
     from vllm.model_executor.layers.quantization.utils import (
@@ -624,6 +633,9 @@ def _install_vq(ks) -> None:
     raw = np.fromfile(os.environ["VLLM_MOE_W2_VQ"], dtype=np.uint8)
     P = raw.size // 8
     _vq_table = torch.from_numpy(raw).view(P, 8).to("cuda")
+    use_e4m3 = moe_w2_mma.dot_mode() == "e4m3"
+    if not use_e4m3:
+        _vq_table_f16 = moe_w2_vq.table_f16(_vq_table)
     vks = [k for k in ks if k % 256 == 0]
     vfns = moe_w2_vq.make_launchers(vks, P, tiers=(
         ("vq", "vqmc4") if _VQ_PREFILL_MB == 16 else ("vq",)))
@@ -632,15 +644,23 @@ def _install_vq(ks) -> None:
             "VLLM_MOE_W2_VQ_PREFILL_CFG", "4,2,1,4").split(","))
         vfns.update(moe_w2_vq.make_launchers(vks, P, cfg=pcfg,
                                              tiers=("vqmc8",)))
-    use_e4m3 = moe_w2_mma.dot_mode() == "e4m3"
+    force_smem_f16 = os.getenv("VLLM_MOE_W2_VQ_SMEM_F16", "0") == "1"
+    use_vqs_i8 = (
+        (_VQ_INT8_ENV == "1")
+        or (_VQ_INT8_ENV == "auto" and not use_e4m3 and not force_smem_f16)
+    )
     if (_VQ_PREFILL_MB == 32 and _VQ_SMEM
-            and (use_e4m3 or os.getenv("VLLM_MOE_W2_VQ_SMEM_F16", "0") == "1")):
+            and (use_e4m3 or use_vqs_i8 or force_smem_f16)):
         if use_e4m3 and _VQ_BS and moe_w2_vq.bs_supported():
             if not _A32_UE8M0:
                 raise RuntimeError("VLLM_MOE_W2_VQ_BS=1 needs power-of-two "
                                    "activation scales: VLLM_MOE_W2_A32_UE8M0=1")
             _vq_table2 = moe_w2_vq.table2_e4m3(_vq_table)
             sfns = moe_w2_vq.make_launchers_bs(vks, P)
+        elif use_vqs_i8:
+            _vq_table_i8, _vq_i8_cs = moe_w2_vq.table_i8(_vq_table)
+            sfns = moe_w2_vq.make_launchers_smem_i8(
+                vks, P, sa64=(_G1 % 64 == 0 and _G2 % 64 == 0))
         else:
             # SA64 fold: valid when both A groups cover whole 64-k blocks
             sfns = moe_w2_vq.make_launchers_smem(
@@ -649,14 +669,23 @@ def _install_vq(ks) -> None:
         vfns.update(sfns)
         f0 = next(iter(sfns.values()), None)
         if f0 is not None:
-            _vqs_meta.update(rows=f0.rows, mt=f0.mt)
+            _vqs_meta.update(rows=f0.rows, mt=f0.mt, i8=getattr(f0, "i8", False))
     vworst = moe_w2_vq.self_test(vfns, P)
     for (tier, K), fn in vfns.items():
         key = {"vq": "w2", "vqs": "w2vqs"}.get(tier, "w2mc4")
-        _fns[(key, K)] = (
-            lambda desc, n_rows, pairs, stream, f=fn:
-            f(desc, _vq_table2 if getattr(f, "bs", False) else _vq_table,
-              n_rows, pairs, stream))
+        if getattr(fn, "i8", False):
+            _fns[(key, K)] = (
+                lambda desc, n_rows, pairs, stream, f=fn:
+                f(desc, _vq_table_i8, n_rows, pairs, stream, cs=_vq_i8_cs))
+        elif getattr(fn, "f16_tab", False):
+            _fns[(key, K)] = (
+                lambda desc, n_rows, pairs, stream, f=fn:
+                f(desc, _vq_table_f16, n_rows, pairs, stream))
+        else:
+            _fns[(key, K)] = (
+                lambda desc, n_rows, pairs, stream, f=fn:
+                f(desc, _vq_table2 if getattr(f, "bs", False) else _vq_table,
+                  n_rows, pairs, stream))
     for key in [k for k in _fns if k[0] == "w2mc4afrag"]:
         del _fns[key]
     _afrag_ok = False
@@ -667,8 +696,10 @@ def _install_vq(ks) -> None:
                 next(iter(vfns.values())).dot if vfns else "-",
                 max(vworst.values()) if vworst else float("nan"),
                 sorted(K for t, K in vfns if t == "vq"),
-                f"smem decode-once (rows {_vqs_meta['rows']}, "
-                f"{_vqs_meta['mt']} tokens)" if _vqs_meta else "vqmc8")
+                (f"smem decode-once {'int8-tc' if _vqs_meta.get('i8') else ''} "
+                 f"(rows {_vqs_meta['rows']}, {_vqs_meta['mt']} tokens)"
+                 ).replace("  ", " ")
+                if _vqs_meta else "vqmc8")
 
 
 # VLLM_MOE_W2_FP4_HOT=<dir>: the static FP4 set comes from a ranked hot-set
@@ -3234,14 +3265,62 @@ def _f32_to_e4m3fn_u8(x):
 
 
 @triton.jit
+def _quant_a32_i8_kernel(x_ptr, q_ptr, s_ptr, K, x_stride, q_stride, s_stride,
+                         eps, GROUPS: tl.constexpr, GSIZE: tl.constexpr):
+    """Symmetric per-group INT8 quantization into [-127, 127] with FP32 scales
+    written at per-32 stride (a32 plane format for wvqs_i8)."""
+    row = tl.program_id(0).to(tl.int64)
+    blk = tl.program_id(1)
+    c0 = blk * (GROUPS * GSIZE)
+    h = c0 + tl.arange(0, GROUPS * GSIZE)
+    mk = h < K
+    v = tl.load(x_ptr + row * x_stride + h, mask=mk, other=0.0).to(tl.float32)
+    v2 = tl.reshape(v, (GROUPS, GSIZE))
+    amax = tl.maximum(tl.max(tl.abs(v2), axis=1), eps)
+    ys = amax * (1.0 / 127.0)
+    q = tl.minimum(tl.maximum(v2 / ys[:, None], -127.0), 127.0)
+    q_i8 = tl.extra.cuda.libdevice.float2int_rn(
+        tl.reshape(q, (GROUPS * GSIZE,))).to(tl.int8)
+    tl.store(q_ptr + row * q_stride + h, q_i8, mask=mk)
+    REP: tl.constexpr = GSIZE // 32
+    if REP == 1:
+        g = blk * GROUPS + tl.arange(0, GROUPS)
+        tl.store(s_ptr + row * s_stride + g, ys, mask=g < K // 32)
+    else:
+        ys_rep = tl.reshape(
+            tl.broadcast_to(ys[:, None], (GROUPS, REP)), (GROUPS * REP,))
+        g = blk * (GROUPS * REP) + tl.arange(0, GROUPS * REP)
+        tl.store(s_ptr + row * s_stride + g, ys_rep, mask=g < K // 32)
+
+
+def _quant_a32_i8(x: torch.Tensor, out_q: torch.Tensor, out_s: torch.Tensor,
+                  group: int, eps: float = 1e-10) -> None:
+    """Quantize rows of `x` to symmetric INT8 [-127, 127] into `out_q` (viewed
+    as int8) with per-32-strided FP32 scales in `out_s`."""
+    rows, K = x.shape
+    if rows == 0:
+        return
+    q_i8 = out_q.view(torch.int8)
+    groups = 256 // group
+    _quant_a32_i8_kernel[(rows, triton.cdiv(K, groups * group))](
+        x, q_i8, out_s, K, x.stride(0), q_i8.stride(0), out_s.stride(0), eps,
+        GROUPS=groups, GSIZE=group, num_warps=4)
+
+
+@triton.jit
 def _quant_gather_kernel(sorted_ids_ptr, x_ptr, a1_ptr, as1_ptr, n_routes,
                          top_k, K, x_stride, eps, fp8_max,
                          GROUPS: tl.constexpr, UE8M0: tl.constexpr = False,
-                         SW_E4M3: tl.constexpr = False):
+                         SW_E4M3: tl.constexpr = False,
+                         num_post_ptr=None,
+                         HAS_NUM_POST: tl.constexpr = False):
     # _quant_a32(x) (group 32, per_token_group_fp8_quant's rounding) +
     # _gather_a_kernel in one launch: each slot quantizes its token's row
     # straight into a1/as1; filler slots get the zero pad row (q 0, scale 0)
     s = tl.program_id(0)
+    if HAS_NUM_POST:
+        if s >= tl.load(num_post_ptr):
+            return
     sid = tl.load(sorted_ids_ptr + s)
     live = sid < n_routes
     row = tl.where(live, sid // top_k, 0).to(tl.int64)
@@ -3270,14 +3349,17 @@ def _quant_gather_kernel(sorted_ids_ptr, x_ptr, a1_ptr, as1_ptr, n_routes,
 
 
 def _quant_gather(sorted_ids, x, a1, as1, n_routes: int, top_k: int,
-                  K: int, eps: float = 1e-10) -> None:
+                  K: int, eps: float = 1e-10, num_post=None) -> None:
     from vllm.model_executor.layers.quantization.utils.fp8_utils import (
         get_fp8_min_max)
     sw = not _triton_e4m3(a1.device.index)
+    has_np = num_post is not None
     _quant_gather_kernel[(sorted_ids.numel(),)](
         sorted_ids, x, a1.view(torch.uint8) if sw else a1, as1,
         n_routes, top_k, K, x.stride(0), eps, get_fp8_min_max()[1],
-        GROUPS=32, UE8M0=_A32_UE8M0, SW_E4M3=sw, num_warps=4)
+        GROUPS=32, UE8M0=_A32_UE8M0, SW_E4M3=sw,
+        num_post_ptr=num_post if has_np else sorted_ids,
+        HAS_NUM_POST=has_np, num_warps=4)
 
 
 @triton.jit
@@ -3422,11 +3504,16 @@ def _silu_and_mul_clamp_fp32_kernel(
 def _silu_clamp_quant_kernel(input_ptr, q_ptr, s_ptr, hidden, input_stride,
                              q_stride, s_stride, limit, eps, fp8_max,
                              GROUPS: tl.constexpr, UE8M0: tl.constexpr = False,
-                             SW_E4M3: tl.constexpr = False):
-    # _silu_and_mul_clamp_fp32 (bf16 product) + the group-32 e4m3 quant of
-    # per_token_group_fp8_quant in one launch: same ops, same rounding
-    # (IEEE div for the scale and the quotient), no act round trip
+                             SW_E4M3: tl.constexpr = False,
+                             INT8: tl.constexpr = False,
+                             num_post_ptr=None,
+                             HAS_NUM_POST: tl.constexpr = False):
+    # _silu_and_mul_clamp_fp32 (bf16 product) + the group-32 e4m3/int8 quant in
+    # one launch: same ops, same rounding, no act round trip
     row = tl.program_id(0)
+    if HAS_NUM_POST:
+        if row >= tl.load(num_post_ptr):
+            return
     h = tl.program_id(1) * (GROUPS * 32) + tl.arange(0, GROUPS * 32)
     mask = h < hidden
     gate = tl.load(input_ptr + row * input_stride + h, mask=mask,
@@ -3439,32 +3526,45 @@ def _silu_clamp_quant_kernel(input_ptr, q_ptr, s_ptr, hidden, input_stride,
     v = (glu * up).to(tl.bfloat16).to(tl.float32)
     v2 = tl.reshape(v, (GROUPS, 32))
     amax = tl.maximum(tl.max(tl.abs(v2), axis=1), eps)
-    ys = tl.math.div_rn(amax, tl.full(amax.shape, fp8_max, tl.float32))
-    if UE8M0:
-        ys = _ceil_pow2(ys)
-    q = tl.math.div_rn(v2, tl.broadcast_to(ys[:, None], (GROUPS, 32)))
-    q = tl.minimum(tl.maximum(q, -fp8_max), fp8_max)
-    q = tl.reshape(q, (GROUPS * 32,))
-    if SW_E4M3:
-        tl.store(q_ptr + row * q_stride + h, _f32_to_e4m3fn_u8(q), mask=mask)
+    if INT8:
+        ys = amax * (1.0 / 127.0)
+        q = tl.minimum(tl.maximum(v2 / ys[:, None], -127.0), 127.0)
+        q_i8 = tl.extra.cuda.libdevice.float2int_rn(
+            tl.reshape(q, (GROUPS * 32,))).to(tl.int8)
+        tl.store(q_ptr + row * q_stride + h, q_i8, mask=mask)
     else:
-        tl.store(q_ptr + row * q_stride + h, q.to(q_ptr.dtype.element_ty),
-                 mask=mask)
+        ys = tl.math.div_rn(amax, tl.full(amax.shape, fp8_max, tl.float32))
+        if UE8M0:
+            ys = _ceil_pow2(ys)
+        q = tl.math.div_rn(v2, tl.broadcast_to(ys[:, None], (GROUPS, 32)))
+        q = tl.minimum(tl.maximum(q, -fp8_max), fp8_max)
+        q = tl.reshape(q, (GROUPS * 32,))
+        if SW_E4M3:
+            tl.store(q_ptr + row * q_stride + h, _f32_to_e4m3fn_u8(q),
+                     mask=mask)
+        else:
+            tl.store(q_ptr + row * q_stride + h, q.to(q_ptr.dtype.element_ty),
+                     mask=mask)
     g = tl.program_id(1) * GROUPS + tl.arange(0, GROUPS)
     tl.store(s_ptr + row * s_stride + g, ys, mask=g < hidden // 32)
 
 
-def _silu_clamp_quant(input_, out_q, out_s, limit) -> None:
+def _silu_clamp_quant(input_, out_q, out_s, limit, num_post=None,
+                      int8: bool = False) -> None:
     from vllm.model_executor.layers.quantization.utils.fp8_utils import (
         get_fp8_min_max)
     rows, twice_hidden = input_.shape
     hidden = twice_hidden // 2
-    sw = not _triton_e4m3(out_q.device.index)
+    sw = (not int8) and (not _triton_e4m3(out_q.device.index))
+    has_np = num_post is not None
+    q_dst = (out_q.view(torch.int8) if int8
+             else out_q.view(torch.uint8) if sw else out_q)
     _silu_clamp_quant_kernel[(rows, triton.cdiv(hidden, 256))](
-        input_, out_q.view(torch.uint8) if sw else out_q, out_s, hidden,
-        input_.stride(0), out_q.stride(0), out_s.stride(0), limit, 1e-10,
+        input_, q_dst, out_s, hidden,
+        input_.stride(0), q_dst.stride(0), out_s.stride(0), limit, 1e-10,
         get_fp8_min_max()[1], GROUPS=8, UE8M0=_A32_UE8M0, SW_E4M3=sw,
-        num_warps=4)
+        INT8=int8, num_post_ptr=num_post if has_np else out_s,
+        HAS_NUM_POST=has_np, num_warps=4)
 
 
 def _silu_and_mul_clamp_fp32(
@@ -5377,19 +5477,39 @@ def _moe_w2_forward_timed(
     ws = _workspaces(slots, T, dev, inter=st["K2"], hidden=st["K13"],
                      n_experts=st["E"])
 
+    from vllm.model_executor.layers.quantization.utils import moe_w2_delta
+    base_mode = st.get("base", False)
+    _tier_peek = (moe_w2_delta._TIER if base_mode
+                  else (None if st.get("pinned") else moe_w2_delta._TIER))
+    _will_pf4 = (_PREFILL_FP4 and prefill and _tier_peek is not None
+                 and _tier_peek.n_slots > 0)
+    can_vqs = (
+        prefill and bool(_vqs_meta) and mblock == _VQ_PREFILL_MB
+        and ("w2vqs", st["K13"]) in _fns and ("w2vqs", st["K2"]) in _fns
+        and st["N13"] % _vqs_meta["rows"] == 0
+        and st["N2"] % _vqs_meta["rows"] == 0
+        and (not _vqs_meta.get("i8", False)
+             or (not _will_pf4 and _EVAL_A_PASSES <= 1))
+    )
+    use_vqs_i8 = can_vqs and _vqs_meta.get("i8", False)
+
     # ---- activation quant (a32: exact f32 scales, group _G1, default 32)
     # into the padded buffer; the buffer's last row is the permanent zero
     # pad row for filler slots.
     xq = ws["xq"]
     pad_row = xq.shape[0] - 1
     qgather = (fused_prep and _QUANT_GATHER
+               and not use_vqs_i8
                and (_triton_e4m3(dev.index)
                     or ws["a1"].dtype == torch.float8_e4m3fn)
                and _G1 == 32 and _A32_DIRECT
                and _EVAL_A_PASSES <= 1
                and st["K13"] % 32 == 0 and x.stride(1) == 1)
     if not qgather:
-        _quant_a32(x, xq[:T], ws["xs"][:T], _G1)
+        if use_vqs_i8:
+            _quant_a32_i8(x, xq[:T], ws["xs"][:T], _G1)
+        else:
+            _quant_a32(x, xq[:T], ws["xs"][:T], _G1)
     # decode fused gather needs no mask (one fewer elementwise launch)
     valid = (None if fused_prep and st["K13"] % 4 == 0
              else sorted_ids < T * top_k)
@@ -5398,7 +5518,7 @@ def _moe_w2_forward_timed(
         # one launch: quantize each slot's token row straight into a1/as1
         # (xq/xs are not written; nothing reads them on this path)
         _quant_gather(sorted_ids, x, ws["a1"], ws["as1"], T * top_k, top_k,
-                      st["K13"])
+                      st["K13"], num_post=num_post)
     elif fused_prep and st["K13"] % 4 == 0:
         _gather_a_kernel[(slots,)](
             sorted_ids, xq.view(torch.int32), ws["xs"],
@@ -5414,8 +5534,6 @@ def _moe_w2_forward_timed(
         torch.index_select(ws["xs"], 0, rows, out=ws["as1"][:slots])
 
     # ---- desc tables in ONE triton launch
-    from vllm.model_executor.layers.quantization.utils import moe_w2_delta
-    base_mode = st.get("base", False)
     # AFRAG (prefill): the GEMM reads fragment-major activations from the
     # dedicated a1f/a2f buffers (filled by the single-pass triton repack
     # below); point the w2 desc 'a' fields there. The w4 tier never reads
@@ -5790,10 +5908,7 @@ def _moe_w2_forward_timed(
     # a1f/a2f (desc built against a1f/a2f above) so the GEMM loads each m16k32
     # A-fragment in one LDG.128. Numerics bit-identical to mc4.
     w2tier = ("w2mc4afrag" if use_afrag else "w2mc4") if prefill else "w2"
-    if (prefill and _vqs_meta and mblock == _VQ_PREFILL_MB
-            and ("w2vqs", st["K13"]) in _fns and ("w2vqs", st["K2"]) in _fns
-            and st["N13"] % _vqs_meta["rows"] == 0
-            and st["N2"] % _vqs_meta["rows"] == 0):
+    if can_vqs:
         _vqs_merge(d[0:2], expert_blocks, valid, pairs, mblock,
                    _vqs_meta["mt"] // mblock)
         w2tier = "w2vqs"
@@ -5858,14 +5973,15 @@ def _moe_w2_forward_timed(
         ws["c13"][:slots].copy_(acc)
     act = ws["act"][:slots]
     if (_SILU_QUANT
-            and (_triton_e4m3(dev.index)
+            and (use_vqs_i8 or _triton_e4m3(dev.index)
                  or ws["a2"].dtype == torch.float8_e4m3fn)
             and st.get("swiglu_limit") is not None
             and _SWIGLU_CLAMP_FP32 and _G2 == 32
             and st["K2"] % 32 == 0 and not _apass):
-        # one launch: clamped SiLU*up (bf16) + group-32 e4m3 quant
+        # one launch: clamped SiLU*up (bf16) + group-32 e4m3/int8 quant
         _silu_clamp_quant(ws["c13"][:slots], ws["a2"][:slots],
-                          ws["as2"][:slots], st["swiglu_limit"])
+                          ws["as2"][:slots], st["swiglu_limit"],
+                          num_post=num_post, int8=use_vqs_i8)
         act = None
     elif st.get("swiglu_limit") is None:
         torch.ops._C.silu_and_mul(act, ws["c13"][:slots])
@@ -5883,7 +5999,10 @@ def _moe_w2_forward_timed(
     # mid-pipeline requant (group _G2, default 32 — the a128-era group-128
     # requant here was one of the two activation-precision gaps vs native)
     if act is not None:
-        _quant_a32(act, ws["a2"][:slots], ws["as2"][:slots], _G2)
+        if use_vqs_i8:
+            _quant_a32_i8(act, ws["a2"][:slots], ws["as2"][:slots], _G2)
+        else:
+            _quant_a32(act, ws["a2"][:slots], ws["as2"][:slots], _G2)
 
     def _gemm2():
         if use_afrag:

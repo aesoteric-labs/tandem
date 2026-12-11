@@ -43,7 +43,7 @@ logger = init_logger(__name__)
 
 _ON = (os.getenv("VLLM_MOE_W2_CPU", "0") == "1"
        and os.getenv("VLLM_MOE_W2_BASE_DIRECT", "0") == "1")
-_TCAP = 32          # tokens per layer job; = TMAX in moe_w2_cpu.cpp (8 reqs x 4 rows)
+_TCAP = 64          # tokens per layer job; = TMAX in moe_w2_cpu.cpp (e.g. 8 reqs x 6 DFly2 rows)
 _KCAP = 8           # routes per token in the pinned blocks
 _HDR = 16
 _HINT_MAX = 128     # predicted ids per hint (LOOKA T cap 8 x top-K <= 16)
@@ -80,18 +80,20 @@ _PF = _PF_MODE in ("1", "slice")
 def _req_kernel(x_ptr, ids_ptr, w_ptr, slot_row_ptr, fslot_row_ptr, cpu_row_ptr,
                 hx_addr, hids_addr, hw_addr, hmsk_addr, H, T, top_k, n_experts,
                 n_pcie, fracq, rmap_ptr, hown_ptr, hmsk_h_addr, hhdr_h_addr,
-                hcnt_ptr,
+                hcnt_ptr, r_lim,
                 HAS_F: tl.constexpr, SPLIT: tl.constexpr,
                 ROWMAP: tl.constexpr, HELP: tl.constexpr, HALL: tl.constexpr,
                 CNT: tl.constexpr,
-                KCAP: tl.constexpr, R: tl.constexpr, EP: tl.constexpr,
+                KCAP: tl.constexpr, RB: tl.constexpr, EP: tl.constexpr,
                 BLOCK: tl.constexpr):
     """grid (T, cdiv(H, BLOCK)): copy x row t into the layer's pinned
     block; program (0, 0) also writes every route and the CPU mask (routes
-    resident in neither GPU pool). SPLIT: the missed experts routed by the
-    most tokens stay on the DIRECT path, min(n_pcie, round(fracq / 65536 x
-    missed routes)) of them; the CPU's experts are flagged in cpu_row for
-    the descriptor build. ROWMAP (planes files): only pinned experts
+    resident in neither GPU pool) in O(r_lim + E) time/registers via RB-sized
+    route chunks and an [EP] expert histogram (scales to T <= 64+).
+    SPLIT: the missed experts routed by the most tokens stay on the DIRECT
+    path, min(n_pcie, round(fracq / 65536 x missed routes)) of them (ties by
+    lowest expert id); the CPU's experts are flagged in cpu_row for the
+    descriptor build. ROWMAP (planes files): only pinned experts
     (rmap_ptr[e] >= 0) can go over the link; cold ones stay on the CPU.
     HELP (helper warm set): missed routes to the helper's experts
     (hown_ptr[e] != 0) go to the helper's mask instead, before the split;
@@ -105,62 +107,99 @@ def _req_kernel(x_ptr, ids_ptr, w_ptr, slot_row_ptr, fslot_row_ptr, cpu_row_ptr,
     hx = hx_addr.to(tl.pointer_type(tl.int16))
     tl.store(hx + t * H + h, tl.load(x_ptr + t * H + h, mask=m), mask=m)
     if (t == 0) & (hb == 0):
-        r = tl.arange(0, R)
-        rt = r // KCAP
-        k = r % KCAP
-        v = (rt < T) & (k < top_k)
-        e = tl.load(ids_ptr + rt * top_k + k, mask=v, other=0)
-        # capture warmups route garbage: only real expert ids go anywhere
-        v = v & (e >= 0) & (e < n_experts)
-        e = tl.where(v, e, 0)
-        res = tl.load(slot_row_ptr + e, mask=v, other=0) >= 0
-        if HAS_F:
-            res = res | (tl.load(fslot_row_ptr + e, mask=v, other=0) >= 0)
-        miss = v & (res == 0)
-        if HELP:
-            hm = (v if HALL else miss) & (tl.load(hown_ptr + e, mask=v, other=0) != 0)
-            miss = miss & ~hm
-            hmh = hmsk_h_addr.to(tl.pointer_type(tl.int32))
-            tl.store(hmh + r, hm.to(tl.int32))
-            # helper route count -> its header word 3 (0: no job, no ring)
-            hhd = hhdr_h_addr.to(tl.pointer_type(tl.int32))
-            tl.store(hhd + 3, tl.sum(hm.to(tl.int32), axis=0))
-            if CNT:
-                tl.atomic_add(hcnt_ptr + e, tl.full((R,), 1, tl.int32),
-                              mask=miss | hm)
-        if SPLIT:
-            # tokens per missed expert; rank distinct experts by
-            # (count desc, id asc); the first n_pcie stay DIRECT
-            same = (e[:, None] == e[None, :]) & miss[:, None] & miss[None, :]
-            cnt = tl.sum(same.to(tl.int32), axis=1)
-            if ROWMAP:
-                link_ok = miss & (tl.load(rmap_ptr + e, mask=v, other=-1) >= 0)
-            else:
-                link_ok = miss
-            first = link_ok & (tl.sum((same & (r[None, :] < r[:, None])).to(tl.int32),
-                                      axis=1) == 0)
-            ahead = (first[None, :] & ((cnt[None, :] > cnt[:, None])
-                     | ((cnt[None, :] == cnt[:, None]) & (e[None, :] < e[:, None]))))
-            rank = tl.sum(ahead.to(tl.int32), axis=1)
-            n_miss = tl.sum(miss.to(tl.int32), axis=0)
-            n_link = tl.minimum(n_pcie, (n_miss * fracq + 32768) >> 16)
-            cpu = miss & ~(link_ok & (rank < n_link))
-            ex = tl.arange(0, EP)
-            tl.store(cpu_row_ptr + ex, tl.zeros((EP,), tl.int32), mask=ex < n_experts)
-            tl.debug_barrier()
-            if HELP:
-                # the main GPU skips the helper's routes like the CPU's
-                tl.store(cpu_row_ptr + e, tl.full((R,), 1, tl.int32), mask=cpu | hm)
-            else:
-                tl.store(cpu_row_ptr + e, tl.full((R,), 1, tl.int32), mask=cpu)
-        else:
-            cpu = miss
         hi = hids_addr.to(tl.pointer_type(tl.int32))
         hw = hw_addr.to(tl.pointer_type(tl.float32))
-        hm = hmsk_addr.to(tl.pointer_type(tl.int32))
-        tl.store(hi + r, e.to(tl.int32))
-        tl.store(hw + r, tl.load(w_ptr + rt * top_k + k, mask=v, other=0.0).to(tl.float32))
-        tl.store(hm + r, cpu.to(tl.int32))
+        hm_p = hmsk_addr.to(tl.pointer_type(tl.int32))
+        if HELP:
+            hmh = hmsk_h_addr.to(tl.pointer_type(tl.int32))
+        if SPLIT:
+            ex = tl.arange(0, EP)
+            tl.store(cpu_row_ptr + ex, tl.zeros((EP,), tl.int32),
+                     mask=ex < n_experts)
+            tl.debug_barrier()
+        h_tot = tl.zeros((), dtype=tl.int32)
+        n_miss = tl.zeros((), dtype=tl.int32)
+        for r0 in range(0, r_lim, RB):
+            r = r0 + tl.arange(0, RB)
+            rm = r < r_lim
+            rt = r // KCAP
+            k = r % KCAP
+            v = rm & (rt < T) & (k < top_k)
+            e = tl.load(ids_ptr + rt * top_k + k, mask=v, other=0)
+            # capture warmups route garbage: only real expert ids go anywhere
+            v = v & (e >= 0) & (e < n_experts)
+            e = tl.where(v, e, 0)
+            res = tl.load(slot_row_ptr + e, mask=v, other=0) >= 0
+            if HAS_F:
+                res = res | (tl.load(fslot_row_ptr + e, mask=v, other=0) >= 0)
+            miss = v & (res == 0)
+            if HELP:
+                hm = ((v if HALL else miss)
+                      & (tl.load(hown_ptr + e, mask=v, other=0) != 0))
+                miss = miss & ~hm
+                tl.store(hmh + r, hm.to(tl.int32), mask=rm)
+                h_tot += tl.sum(hm.to(tl.int32), axis=0)
+                if CNT:
+                    tl.atomic_add(hcnt_ptr + e, tl.full((RB,), 1, tl.int32),
+                                  mask=miss | hm)
+            tl.store(hi + r, e.to(tl.int32), mask=rm)
+            tl.store(hw + r,
+                     tl.load(w_ptr + rt * top_k + k, mask=v,
+                             other=0.0).to(tl.float32), mask=rm)
+            tl.store(hm_p + r, miss.to(tl.int32), mask=rm)
+            if SPLIT:
+                n_miss += tl.sum(miss.to(tl.int32), axis=0)
+                tl.atomic_add(cpu_row_ptr + e, tl.full((RB,), 1, tl.int32),
+                              mask=miss)
+        if HELP:
+            # helper route count -> its header word 3 (0: no job, no ring)
+            hhd = hhdr_h_addr.to(tl.pointer_type(tl.int32))
+            tl.store(hhd + 3, h_tot)
+        if SPLIT:
+            tl.debug_barrier()
+            ex = tl.arange(0, EP)
+            em = ex < n_experts
+            cnt = tl.load(cpu_row_ptr + ex, mask=em, other=0)
+            n_link = tl.minimum(n_pcie, (n_miss * fracq + 32768) >> 16)
+            is_cpu = cnt > 0
+            if n_link > 0:
+                if ROWMAP:
+                    link_ok = is_cpu & (
+                        tl.load(rmap_ptr + ex, mask=em, other=-1) >= 0)
+                else:
+                    link_ok = is_cpu
+                # Unique score per expert: higher count wins, ties break by
+                # lowest expert id (identical to the old O(R^2) ranking).
+                score = tl.where(link_ok, (cnt << 16) | ((EP - 1) - ex), 0)
+                mx = tl.max(score, axis=0)
+                k_pick = 0
+                while (k_pick < n_link) & (mx > 0):
+                    picked = score == mx
+                    is_cpu = is_cpu & ~picked
+                    score = tl.where(picked, 0, score)
+                    mx = tl.max(score, axis=0)
+                    k_pick += 1
+            tl.store(cpu_row_ptr + ex, is_cpu.to(tl.int32), mask=em)
+            if n_link > 0:
+                tl.debug_barrier()
+                for r0 in range(0, r_lim, RB):
+                    r = r0 + tl.arange(0, RB)
+                    rm = r < r_lim
+                    om = tl.load(hm_p + r, mask=rm, other=0) != 0
+                    e = tl.load(hi + r, mask=rm & om, other=0)
+                    keep = om & (
+                        tl.load(cpu_row_ptr + e, mask=rm & om, other=0) != 0)
+                    tl.store(hm_p + r, keep.to(tl.int32), mask=rm)
+            if HELP:
+                # the main GPU skips the helper's routes like the CPU's
+                tl.debug_barrier()
+                for r0 in range(0, r_lim, RB):
+                    r = r0 + tl.arange(0, RB)
+                    rm = r < r_lim
+                    is_h = tl.load(hmh + r, mask=rm, other=0) != 0
+                    e = tl.load(hi + r, mask=rm & is_h, other=0)
+                    tl.store(cpu_row_ptr + e, tl.full((RB,), 1, tl.int32),
+                             mask=rm & is_h)
 
 
 @triton.jit
@@ -444,6 +483,8 @@ class _S:
     serving = False           # vLLM's graph capture is over
     g_wait = None
     g_split = False           # alt split: the helper owns half the hot set
+    g_tcap = _TCAP            # largest token bucket captured on helper GPU
+    g_bkt_t = None            # [g_tcap + 1] actual bucket T for each token count
     helper = None
 
 
@@ -671,13 +712,18 @@ def arm(btier) -> None:
             raise RuntimeError("VLLM_MOE_W2_VQ: the helper GPU cannot decode "
                                "vector codes; use the CPU experts")
         if moe_w2_helper.enabled() and not hybrid:
+            hlp_tcap = min(_TCAP, max(1, moe_w2_cubit._PREFILL_T))
             hlp = moe_w2_helper.Helper(
                 _S, host, int(btier.slot_bytes), st["off_s13"], st["off_c2"],
-                st["off_s2"], H, I, int(st["E"]), _KCAP, _TCAP,
+                st["off_s2"], H, I, int(st["E"]), _KCAP, hlp_tcap,
                 float(lim) if lim is not None else None)
             ex = (ctypes.c_uint64 * len(hlp.execs))(*hlp.execs)
-            bk = (ctypes.c_int * len(hlp.bucket_of))(*hlp.bucket_of)
+            bof = (hlp.bucket_of
+                   + [hlp.bucket_of[-1]] * max(0, _TCAP + 1 - len(hlp.bucket_of)))
+            bk = (ctypes.c_int * (_TCAP + 1))(*bof[:_TCAP + 1])
             _S.helper = hlp
+            _S.g_tcap = hlp.buckets[-1]
+            _S.g_bkt_t = [hlp.buckets[b] for b in hlp.bucket_of]
             _S.eng = _S.lib.w2e_create_gpu(
                 n, _S.hdr.data_ptr(), _S.glob.data_ptr(), hlp.ctx,
                 hlp.stream.cuda_stream, ex, len(hlp.buckets), bk)
@@ -756,7 +802,8 @@ def arm(btier) -> None:
             except Exception as e:  # noqa: BLE001 - keep the CPU experts
                 logger.warning("moe_w2 helper GPU disabled (CPU experts "
                                "stay on): %s", e)
-                _S.g_eng = _S.g_dyn = _S.g_cnt = None
+                _S.g_eng = _S.g_dyn = _S.g_cnt = _S.helper = _S.g_bkt_t = None
+                _S.g_tcap = _TCAP
                 _S.g_split = False
         _S.armed = True
         logger.info("moe_w2 CPU experts armed (%s%s): %d layers, %d threads, "
@@ -835,14 +882,20 @@ def _arm_helper(btier, keys, st, H, I, lim, vq) -> None:
         _S.g_cnt = torch.zeros((n, E), dtype=torch.int32, device=btier.dev)
     raw = (np.fromfile(os.environ["VLLM_MOE_W2_VQ"], dtype=np.uint8)
            if vq else None)
+    from vllm.model_executor.layers.quantization.utils import moe_w2_cubit
+    hlp_tcap = min(_TCAP, max(1, moe_w2_cubit._PREFILL_T))
     hlp = moe_w2_helper.Helper(
         _S, None, sb, st["off_s13"], st["off_c2"], st["off_s2"], H, I, E,
-        _KCAP, _TCAP, float(lim) if lim is not None else None,
+        _KCAP, hlp_tcap, float(lim) if lim is not None else None,
         sets=sets, fetch=fetch, msk=_S.g_msk, y=_S.g_y, vq=raw,
         pool_rows=int(moe_w2_helper.warm_gb() * 2**30 // sb) if dyn else 0)
     ex = (ctypes.c_uint64 * len(hlp.execs))(*hlp.execs)
-    bk = (ctypes.c_int * len(hlp.bucket_of))(*hlp.bucket_of)
+    bof = (hlp.bucket_of
+           + [hlp.bucket_of[-1]] * max(0, _TCAP + 1 - len(hlp.bucket_of)))
+    bk = (ctypes.c_int * (_TCAP + 1))(*bof[:_TCAP + 1])
     _S.helper = hlp
+    _S.g_tcap = hlp.buckets[-1]
+    _S.g_bkt_t = [hlp.buckets[b] for b in hlp.bucket_of]
     _S.g_eng = _S.lib.w2e_create_gpu(
         n, _S.g_hdr.data_ptr(), _S.g_glob.data_ptr(), hlp.ctx,
         hlp.stream.cuda_stream, ex, len(hlp.buckets), bk)
@@ -866,7 +919,8 @@ def request(layer_key: int, x: torch.Tensor, topk_ids: torch.Tensor,
     non-resident routes to the CPU. False when the layer is not served."""
     T = x.shape[0]
     i = _S.key_idx.get(layer_key)
-    if not on() or T > _TCAP or i is None:
+    tcap = _S.g_tcap if _S.helper is not None else _TCAP
+    if not on() or T > tcap or i is None:
         return False
     top_k = topk_ids.shape[1]
     H = x.shape[1]
@@ -877,6 +931,9 @@ def request(layer_key: int, x: torch.Tensor, topk_ids: torch.Tensor,
         # this request must see the same ownership)
         _S.g_snap[i].copy_(_S.g_own[i], non_blocking=True)
     xc = x.contiguous()
+    bkt_t = (_S.g_bkt_t[T] if (_S.helper is not None and _S.g_bkt_t is not None)
+             else T)
+    r_lim = bkt_t * _KCAP
     _req_kernel[(T, triton.cdiv(H, 1024))](
         xc.view(torch.int16), topk_ids.contiguous(), topk_weights.contiguous(),
         slot_row, frow, _S.cpu_rows[i], _S.x[i].data_ptr(),
@@ -888,12 +945,11 @@ def request(layer_key: int, x: torch.Tensor, topk_ids: torch.Tensor,
         _S.g_msk[i].data_ptr() if _S.g_eng else 0,
         _S.g_hdr[i].data_ptr() if _S.g_eng else 0,
         _S.g_cnt[i] if _S.g_cnt is not None else slot_row,
+        r_lim,
         HAS_F=ftier is not None, SPLIT=_SPLIT, ROWMAP=_S.rmap is not None,
         HELP=bool(_S.g_eng), HALL=bool(_S.g_eng) and _S.g_split,
         CNT=_S.g_cnt is not None,
-        # R sized to this call's routes: the SPLIT ranking is O(R^2) in one
-        # program (R = cap x 8 = 256 cost ~9% at 1 user)
-        KCAP=_KCAP, R=triton.next_power_of_2(T * _KCAP),
+        KCAP=_KCAP, RB=64,
         EP=triton.next_power_of_2(_S.E),
         BLOCK=1024)
     _ring_kernel[(1,)](_S.seq, int(layer_key == _S.first_key),
@@ -930,7 +986,7 @@ def hint(layer_key: int, pred: torch.Tensor) -> None:
 def helper_split(layer_key: int, T: int) -> bool:
     """Alt split on for this decode call: the main GPU drops the helper's
     routes (moe_w2_helper.remap) and request() gets the full routing."""
-    return (_S.g_split and _S.g_eng is not None and on() and T <= _TCAP
+    return (_S.g_split and _S.g_eng is not None and on() and T <= _S.g_tcap
             and layer_key in _S.key_idx)
 
 
