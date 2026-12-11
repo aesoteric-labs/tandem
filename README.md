@@ -1,15 +1,64 @@
 # Tandem-vLLM (Aesoteric Fork)
 
-**A local & single-node inference engine for running DeepSeek-V4.1 on accessible NVIDIA GPUs (Ampere, Hopper, Blackwell) with unified paged KV and RAM-streamed VQ2 experts — part of the inference stack behind [Aesoteric](https://aesoteric.ai).**
+**A local & single-node DeepSeek-V4.1 inference engine for NVIDIA GPUs (Ampere, Hopper, Blackwell) with unified paged KV and RAM-streamed VQ2 experts — partly what [Aesoteric](https://aesoteric.ai) uses.**
 
-This is [Aesoteric Labs'](https://aesoteric.ai) fork of [ewhacc/tandem](https://github.com/ewhacc/tandem) (Tandem-vLLM 0.3.4). In addition to upstream Tandem, this fork adds:
+This is [Aesoteric Labs'](https://aesoteric.ai) fork of [ewhacc/tandem](https://github.com/ewhacc/tandem) (Tandem-vLLM 0.3.4). On top of upstream Tandem, this fork adds:
 
-- **Multi-tenant prefix-cache isolation & TTL** (`cache_salt` scoping, opt-out `no_store`, bounded TTL) over vLLM's unified paged MLA KV pool (one shared KV pool dynamically serving concurrent streams up to 1M context).
-- **Faster cold startup & long-context prefill**: direct `os.preadv` VQ2 expert loading into pinned host RAM (no GPU bounce), high-queue-depth sorted/deduplicated disk Engram prefill with preloaded scales, and Layer-20 CED prompt skip on long prefill chunks.
+- **DFly2 speculative decoding across SM86/SM90/SM100/SM120** (`SPEC_METHOD=dfly2 SPEC_MODEL=...`), with zero extra drafter KV cache and full compatibility with Layer-20 CED prompt skip.
+- **Multi-tenant prefix-cache isolation & TTL** (`cache_salt` scoping, `no_store` opt-out, bounded TTL) over vLLM's unified paged MLA KV pool (up to 1M context).
+- **Faster cold startup & long-context prefill**: direct `os.preadv` VQ2 expert loading into pinned host RAM (no GPU bounce), high-queue-depth sorted/deduplicated disk Engram prefill with preloaded scales, and Layer-20 CED prompt skip on non-final prefill chunks.
 - **Broad NVIDIA GPU optimization**: reproducible multi-arch Docker image covering `sm_86` (RTX A6000 / 3090), `sm_90` (H200), `sm_100` (B200), and `sm_120` (RTX PRO 6000 / 5090), including fused SM86 FP8 quantization, dynamic helper-GPU backfill, and bit-exact AVX2 `gemv_vq` CPU fallback.
 - **KV cache & scheduler observability** metrics.
 
-> Looking for uncensored local quants? See [huggingface.co/aesoteric](https://huggingface.co/aesoteric). Looking for hosted unrestricted inference? Try [aesoteric.ai](https://aesoteric.ai).
+> Looking for quants optimized for local uncensored serving? See [huggingface.co/aesoteric](https://huggingface.co/aesoteric). Want hosted unrestricted 1M-context inference without provisioning GPUs? Try [aesoteric.ai](https://aesoteric.ai).
+
+## Quick start (Docker)
+
+Download the local uncensored VQ2 quant (~292 GiB / ~314 GB) and build the image:
+
+```bash
+hf download aesoteric/DeepSeek-V4.1-Flash-1017-Tandem-VQ2 \
+  --local-dir ./DeepSeek-V4.1-Flash-1017-Tandem-VQ2
+
+git clone https://github.com/aesoteric-labs/tandem.git
+cd tandem
+docker build -t aesoteric/tandem:latest .
+```
+
+Start an OpenAI-compatible server on one or more GPUs:
+
+```bash
+# 1x RTX PRO 6000 (96 GiB, sm_120) + 192+ GiB RAM
+docker run --rm --gpus all --network host --ulimit memlock=-1 \
+  -v "$(pwd)/../DeepSeek-V4.1-Flash-1017-Tandem-VQ2:/model:ro" \
+  aesoteric/tandem:latest \
+  MODEL=/model FP4_TOP=0 BASE_GB=56 KV_GB=8 ENGRAM=files MAX_LEN=262144 NUM_SEQS=16 STEP_T=32 PORT=8000
+
+# 1x H200 (141 GiB, sm_90, 1M context)
+docker run --rm --gpus all --network host --ulimit memlock=-1 \
+  -v "$(pwd)/../DeepSeek-V4.1-Flash-1017-Tandem-VQ2:/model:ro" \
+  aesoteric/tandem:latest \
+  MODEL=/model FP4_TOP=0 BASE_GB=90 KV_GB=12 ENGRAM=files MAX_LEN=1048576 NUM_SEQS=16 STEP_T=32 PORT=8000
+
+# 3x RTX A6000 (48 GiB, sm_86, TP=2 + helper GPU)
+docker run --rm --gpus all --network host --ulimit memlock=-1 \
+  -v "$(pwd)/../DeepSeek-V4.1-Flash-1017-Tandem-VQ2:/model:ro" \
+  aesoteric/tandem:latest \
+  MODEL=/model GPU=0,1 HELPER_GPU=2 HELPER_GB=36 BASE_GB=24 KV_GB=4 ENGRAM=files PORT=8000
+```
+
+To enable **DFly2 speculative decoding**, mount a DFly2 draft checkpoint (e.g. `AngelSlim/DS-V4.1-Flash-DFly2-B6`) at `/draft:ro` and append `SPEC_METHOD=dfly2 SPEC_MODEL=/draft`.
+
+Send a request once the server is ready:
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "/model",
+    "messages": [{"role": "user", "content": "Explain MLA KV caching in one sentence."}]
+  }'
+```
 
 ---
 
