@@ -46,34 +46,51 @@ __device__ __forceinline__ u32 sgn2(u32 s) {
   return ((s & 1u) << 15) | ((s & 2u) << 30);
 }
 
+// sign bits s (bits 0..3) -> carry-free 2's-complement negation of 4 packed
+// int8 values in [-127, 127]. Non-zero byte mask prevents 0x00 -> 0x100 carry.
+__device__ __forceinline__ u32 neg4_s8(u32 v, u32 s) {
+  const u32 neg = sgn4(s);
+  const u32 nz = ((v & 0x7f7f7f7fu) + 0x7f7f7f7fu) | v;
+  const u32 eff = neg & nz;
+  const u32 a1 = eff >> 7;
+  const u32 xm = eff | (eff - a1);
+  return (v ^ xm) + a1;
+}
+
+__device__ __forceinline__ void mma_i8(int (&c)[4], u32 a0, u32 a1, u32 a2,
+                                       u32 a3, u32 b0, u32 b1) {
+  c[0] = c[1] = c[2] = c[3] = 0;
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
 __device__ __forceinline__ float half_oct(int h) {
   // 2^(h / 2), h integer half octaves
   const float r = __uint_as_float((u32)((h >> 1) + 127) << 23);
   return (h & 1) ? r * 1.41421356237f : r;
 }
 
-// F16 (SM80/86, SM90): the table is held as f16 (2 x u64 per pattern, exact
-// from e4m3), activations convert e4m3 -> f16 in-register (exact), and each
-// 32-k block is two m16n8k16 f16 mmas over the same per-lane k order.
+// F16 (SM80/86, SM90): the table is pre-converted to f16 (2 x u64 per pattern,
+// exact from e4m3) and copied directly into shared memory; activations convert
+// e4m3 -> f16 in-register (exact), and each 32-k block is two m16n8k16 f16
+// mmas over the same per-lane k order.
 template <int K, int NB, int WK, int NT, int P, int F16>
 __device__ __forceinline__ void wvq(const u64 *descs, const u64 *tab) {
-  __shared__ u64 C[F16 ? 2 * P : P];
+  const u64 *d = descs + blockIdx.y * 6;
+  const int m = (int)d[5];
+  if (m <= 0) return;
+  __shared__ __align__(16) u64 C[F16 ? 2 * P : P];
   for (int i = threadIdx.x; i < P; i += blockDim.x) {
     if (F16) {
-      const u64 t = tab[i];
-      u32 x0, x1, x2, x3;
-      e4m3x4_f16((u32)t, x0, x1);
-      e4m3x4_f16((u32)(t >> 32), x2, x3);
-      C[2 * i] = (u64)x0 | ((u64)x1 << 32);
-      C[2 * i + 1] = (u64)x2 | ((u64)x3 << 32);
+      ((uint4 *)C)[i] = ((const uint4 *)tab)[i];
     } else {
       C[i] = tab[i];
     }
   }
   __syncthreads();
-  const u64 *d = descs + blockIdx.y * 6;
-  const int m = (int)d[5];
-  if (m <= 0) return;
   const u8 *A = (const u8 *)d[0];
   const float *AS = (const float *)d[1];
   const u8 *W = (const u8 *)d[2];
@@ -317,6 +334,7 @@ def make_launchers(ks, P=512, cfg=None, tiers=("vq", "vqmc4"),
                          f"cuModuleGetFunction {name}")
         fns[key] = _launcher(fn, key[1], *tcfg[key[0]], key[0])
         fns[key].dot = dot
+        fns[key].f16_tab = (dot == "f16")
     return fns
 
 
@@ -366,9 +384,10 @@ __device__ __forceinline__ void cp8(void *s, const void *g) {
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 
-template <int K, int NB, int MT, int WR, int WT, int S, int P, int SA64, int F16>
-__device__ __forceinline__ void wvqs(const u64 *descs, const u64 *tab) {
+template <int K, int NB, int MT, int WR, int WT, int S, int P, int SA64, int F16, int I8 = 0>
+__device__ __forceinline__ void wvqs(const u64 *descs, const u64 *tab, float cs = 1.f) {
   static_assert(S >= 3, "pipeline depth");
+  static_assert(!(F16 && I8), "F16 and I8 are mutually exclusive");
   constexpr int NW = WR * WT, NTH = 32 * NW, KB = K / 64, G = K / 32, BB = 256;
   constexpr int JB = NB / WR, NTW = MT / 8 / WT, AST = 64;
   constexpr int SC = NB * BB, SA = MT * AST, SAS = MT * 8, SW = NB * 48;
@@ -396,12 +415,7 @@ __device__ __forceinline__ void wvqs(const u64 *descs, const u64 *tab) {
   const int wr = warp % WR, wt = warp / WR;
   for (int i = threadIdx.x; i < P; i += NTH) {
     if (F16) {
-      const u64 t = tab[i];
-      u32 x0, x1, x2, x3;
-      e4m3x4_f16((u32)t, x0, x1);
-      e4m3x4_f16((u32)(t >> 32), x2, x3);
-      C[2 * i] = (u64)x0 | ((u64)x1 << 32);
-      C[2 * i + 1] = (u64)x2 | ((u64)x3 << 32);
+      ((uint4 *)C)[i] = ((const uint4 *)tab)[i];
     } else {
       C[i] = tab[i];
     }
@@ -456,8 +470,13 @@ __device__ __forceinline__ void wvqs(const u64 *descs, const u64 *tab) {
           u32 sg = code & 0x7fu;
           sg |= (__popc(sg) & 1u) << 7;
           const u64 v = C[code >> 7];
-          a[i >> 1][i & 1][0] = (u32)v ^ sgn4(sg);
-          a[i >> 1][i & 1][1] = (u32)(v >> 32) ^ sgn4(sg >> 4);
+          if (I8) {
+            a[i >> 1][i & 1][0] = neg4_s8((u32)v, sg);
+            a[i >> 1][i & 1][1] = neg4_s8((u32)(v >> 32), sg >> 4);
+          } else {
+            a[i >> 1][i & 1][0] = (u32)v ^ sgn4(sg);
+            a[i >> 1][i & 1][1] = (u32)(v >> 32) ^ sgn4(sg >> 4);
+          }
         }
         Wd[((buf * NB + j) * 2 + 0) * 32 + lane] = make_uint4(a[0][0][0], a[0][1][0], a[0][0][1], a[0][1][1]);
         Wd[((buf * NB + j) * 2 + 1) * 32 + lane] = make_uint4(a[1][0][0], a[1][1][0], a[1][0][1], a[1][1][1]);
@@ -470,7 +489,8 @@ __device__ __forceinline__ void wvqs(const u64 *descs, const u64 *tab) {
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
           const int c = (kb & 3) * 2 + h;
-          Rs[((buf * NB + j) * 2 + h) * 16 + lane] = half_oct(T - (int)((js >> (2 * (2 * c + r))) & 3u));
+          const float rv = half_oct(T - (int)((js >> (2 * (2 * c + r))) & 3u));
+          Rs[((buf * NB + j) * 2 + h) * 16 + lane] = I8 ? rv * cs : rv;
         }
       }
     }
@@ -564,6 +584,26 @@ __device__ __forceinline__ void wvqs(const u64 *descs, const u64 *tab) {
                 acc[q][jj][3] = fmaf(p[3], sa[h][1] * r[jj][h][1], acc[q][jj][3]);
               }
             }
+          } else if (I8) {
+            if (SA64) {
+              int p0[4], p1[4];
+              mma_i8(p0, f[jj][0].x, f[jj][0].y, f[jj][0].z, f[jj][0].w, b[0], b[1]);
+              mma_i8(p1, f[jj][1].x, f[jj][1].y, f[jj][1].z, f[jj][1].w, b[2], b[3]);
+              acc[q][jj][0] = fmaf(fmaf((float)p1[0], r[jj][1][0], (float)p0[0] * r[jj][0][0]), sa[0][0], acc[q][jj][0]);
+              acc[q][jj][1] = fmaf(fmaf((float)p1[1], r[jj][1][0], (float)p0[1] * r[jj][0][0]), sa[0][1], acc[q][jj][1]);
+              acc[q][jj][2] = fmaf(fmaf((float)p1[2], r[jj][1][1], (float)p0[2] * r[jj][0][1]), sa[0][0], acc[q][jj][2]);
+              acc[q][jj][3] = fmaf(fmaf((float)p1[3], r[jj][1][1], (float)p0[3] * r[jj][0][1]), sa[0][1], acc[q][jj][3]);
+            } else {
+#pragma unroll
+              for (int h = 0; h < 2; ++h) {
+                int p[4];
+                mma_i8(p, f[jj][h].x, f[jj][h].y, f[jj][h].z, f[jj][h].w, b[2 * h], b[2 * h + 1]);
+                acc[q][jj][0] = fmaf((float)p[0], sa[h][0] * r[jj][h][0], acc[q][jj][0]);
+                acc[q][jj][1] = fmaf((float)p[1], sa[h][1] * r[jj][h][0], acc[q][jj][1]);
+                acc[q][jj][2] = fmaf((float)p[2], sa[h][0] * r[jj][h][1], acc[q][jj][2]);
+                acc[q][jj][3] = fmaf((float)p[3], sa[h][1] * r[jj][h][1], acc[q][jj][3]);
+              }
+            }
           } else if (SA64) {
             float p0[4], p1[4];
             mma(p0, f[jj][0].x, f[jj][0].y, f[jj][0].z, f[jj][0].w, b[0], b[1]);
@@ -610,7 +650,12 @@ __device__ __forceinline__ void wvqs(const u64 *descs, const u64 *tab) {
 
 _ENTRY_SMEM = r"""
 extern "C" __global__ void __launch_bounds__({threads}, 1)
-{name}(const u64 *descs, const u64 *tab) {{ wvqs<{K}, {NB}, {MT}, {WR}, {WT}, {S}, {P}, {SA64}, {F16}>(descs, tab); }}
+{name}(const u64 *descs, const u64 *tab) {{ wvqs<{K}, {NB}, {MT}, {WR}, {WT}, {S}, {P}, {SA64}, {F16}, 0>(descs, tab); }}
+"""
+
+_ENTRY_SMEM_I8 = r"""
+extern "C" __global__ void __launch_bounds__({threads}, 1)
+{name}(const u64 *descs, const u64 *tab, float cs) {{ wvqs<{K}, {NB}, {MT}, {WR}, {WT}, {S}, {P}, {SA64}, 0, 1>(descs, tab, cs); }}
 """
 
 # (NB, MT, WR, WT, S):
@@ -669,8 +714,75 @@ def make_launchers_smem(ks, P=512, cfg=None, sa64=True, f16=None) -> dict:
         moe_w2_cubit._ck(cu.cuFuncSetAttribute(fn, 8, sb), f"smem {name}")
         fns[key] = _launcher_smem(fn, key[1], nb, 32 * wr * wt, sb)
         fns[key].dot = "f16" if f16 else "e4m3"
+        fns[key].f16_tab = bool(f16)
         fns[key].mt, fns[key].sa64 = mt, sa64
     return fns
+
+
+def make_launchers_smem_i8(ks, P=512, cfg=None, sa64=True) -> dict:
+    """{("vqs", K): fn(desc, table_i8, n_rows, pairs, stream=None, cs=...)}:
+    shared-memory decode-once INT8 tensor-core prefill kernel
+    (mma.sync.m16n8k32 s8 x s8 -> s32; 4x peak TC rate vs f16->f32 on SM86,
+    2x on SM90). Fits NB=16, MT=128 in 83 KiB smem (< 99 KiB SM86 limit)."""
+    from vllm.model_executor.layers.quantization.utils import moe_w2_cubit
+    torch.zeros(1, device="cuda")
+    cap = torch.cuda.get_device_capability()
+    nb, mt, wr, wt, st = cfg or SMEM_CFG
+    assert nb % wr == 0 and mt % (8 * wt) == 0 and st >= 3
+    arch = os.getenv("VLLM_MOE_W2_MMA_ARCH") or f"sm_{cap[0]}{cap[1]}"
+    src = moe_w2_mma._SRC + _SRC + _SRC_SMEM
+    names = {}
+    for k in ks:
+        if k % 256:
+            continue
+        name = (f"moe_vqsi8_p{P}_k{k}_nb{nb}_mt{mt}_wr{wr}_wt{wt}_s{st}"
+                f"_a{int(sa64)}")
+        names[("vqs", k)] = name
+        src += _ENTRY_SMEM_I8.format(threads=32 * wr * wt, name=name, K=k,
+                                     NB=nb, MT=mt, WR=wr, WT=wt, S=st, P=P,
+                                     SA64=int(sa64))
+    img = moe_w2_mma._compile(src, arch)
+    cu = moe_w2_cubit._driver()
+    mod = ctypes.c_void_p()
+    moe_w2_cubit._ck(cu.cuModuleLoadData(ctypes.byref(mod), img),
+                     "cuModuleLoadData moe_w2_vq smem i8")
+    moe_w2_mma._modules.append((mod, img))
+    sb = smem_bytes(nb, mt, st, P, f16=False)
+    fns = {}
+    for key, name in names.items():
+        fn = ctypes.c_void_p()
+        moe_w2_cubit._ck(cu.cuModuleGetFunction(ctypes.byref(fn), mod,
+                                                name.encode()),
+                         f"cuModuleGetFunction {name}")
+        moe_w2_cubit._ck(cu.cuFuncSetAttribute(fn, 8, sb), f"smem {name}")
+        fns[key] = _launcher_smem_i8(fn, key[1], nb, 32 * wr * wt, sb)
+        fns[key].dot, fns[key].i8 = "s8", True
+        fns[key].mt, fns[key].sa64 = mt, sa64
+    return fns
+
+
+def _launcher_smem_i8(fn, K, nb, threads, sb):
+    from vllm.model_executor.layers.quantization.utils import moe_w2_cubit
+    cu = moe_w2_cubit._driver()
+    rows = 16 * nb
+
+    def launch(desc, table, n_rows, pairs, stream=None, cs=1.0):
+        if n_rows % rows:
+            raise ValueError(f"moe_w2_vq smem i8: n_rows={n_rows} not a multiple of {rows}")
+        if stream is None:
+            stream = torch.cuda.current_stream().cuda_stream
+        elif not isinstance(stream, int):
+            stream = stream.value or 0
+        args = [ctypes.c_uint64(desc.data_ptr()),
+                ctypes.c_uint64(table.data_ptr()),
+                ctypes.c_float(float(cs))]
+        argv = (ctypes.c_void_p * 3)(*[ctypes.cast(ctypes.byref(x), ctypes.c_void_p)
+                                       for x in args])
+        moe_w2_cubit._ck(cu.cuLaunchKernel(fn, n_rows // rows, pairs, 1, threads, 1, 1,
+                                           sb, stream, argv, None), "launch moe_w2_vq smem i8")
+
+    launch.tier, launch.K, launch.rows = "vqs", K, rows
+    return launch
 
 
 def _launcher_smem(fn, K, nb, threads, sb):
@@ -958,6 +1070,22 @@ def table_e4m3(C: torch.Tensor) -> torch.Tensor:
     return C.float().to(torch.float8_e4m3fn).view(torch.uint8).contiguous()
 
 
+def table_f16(t: torch.Tensor) -> torch.Tensor:
+    """e4m3 table uint8 [P, 8] -> float16 [P, 8] (exact conversion, 16 B/row)."""
+    return t.view(torch.float8_e4m3fn).to(torch.float16).contiguous()
+
+
+def table_i8(t: torch.Tensor) -> tuple[torch.Tensor, float]:
+    """e4m3 table uint8 [P, 8] -> (int8 [P, 8] in [-127, 127], scale cs).
+    cs is the power of two placing max |C| in [64, 127] (1/16 for e2m1-range
+    tables, matching moe_w2_cpu._vq_table so 96%+ of entries stay exact)."""
+    c = t.view(torch.float8_e4m3fn).float()
+    m = float(c.abs().max())
+    cs = 2.0 ** -math.floor(math.log2(127.0 / m)) if m > 0.0 else 1.0
+    q = (c / cs).round().clamp(-127, 127).to(torch.int8).contiguous()
+    return q, cs
+
+
 def pack_vq(idx: torch.Tensor, sg: torch.Tensor, s: torch.Tensor,
             q: torch.Tensor | None = None):
     """One matrix's codes (VQExperts layout: idx [N, K/8] pattern index, sg
@@ -1019,9 +1147,10 @@ def ref_weight_bs(idx, sg, s, q, C):
     return v.view(N, -1) * torch.exp2(e).repeat_interleave(32, 1)
 
 
-def op_case(N, K, m, P, gen, dev="cuda", ag=32, bs=False):
-    """Random codes in the super-block format, e4m3 activations with per-32
-    scales -> (desc, buffers, f32 reference [m, N], e4m3 table)."""
+def op_case(N, K, m, P, gen, dev="cuda", ag=32, bs=False, i8=False):
+    """Random codes in the super-block format, e4m3 (or int8 when i8=True)
+    activations with per-ag scales -> (desc, buffers, f32 reference [m, N],
+    table)."""
     K8, G = K // 8, K // 32
     idx = torch.randint(0, P, (N, K8), generator=gen).to(dev)
     sg = torch.randint(0, 256, (N, K8), generator=gen).to(dev).to(torch.uint8)
@@ -1031,11 +1160,20 @@ def op_case(N, K, m, P, gen, dev="cuda", ag=32, bs=False):
     H = (T[..., None] - j).view(N, G)
     s = (127 + torch.div(H, 2, rounding_mode="floor")).to(torch.uint8)
     q = (2 * (H % 2)).to(torch.uint8)
-    C = torch.rand(P, 8, generator=gen).to(dev) * 6
-    a = (torch.randn(m, K, generator=gen).to(dev) * 2).to(torch.float8_e4m3fn)
-    a_s = torch.exp2(torch.randint(-4, 4, (m, K // ag), generator=gen).float()).to(dev)
-    a_s = a_s.repeat_interleave(ag // 32, 1).contiguous()
+    if i8:
+        C = (torch.rand(P, 8, generator=gen).to(dev) * 2.0 - 1.0) * 6.0
+        C[0, :4] = torch.tensor([0.0, -6.0, 6.0, -0.0625], device=dev)
+    else:
+        C = torch.rand(P, 8, generator=gen).to(dev) * 6
     W = (ref_weight_bs if bs else ref_weight)(idx, sg, s, q, C)
+    if i8:
+        a = torch.randint(-127, 128, (m, K), generator=gen).to(dev).to(torch.int8)
+        a_s = (torch.exp2(torch.randint(-4, 4, (m, K // ag), generator=gen).float()).to(dev)
+               / 127.0)
+    else:
+        a = (torch.randn(m, K, generator=gen).to(dev) * 2).to(torch.float8_e4m3fn)
+        a_s = torch.exp2(torch.randint(-4, 4, (m, K // ag), generator=gen).float()).to(dev)
+    a_s = a_s.repeat_interleave(ag // 32, 1).contiguous()
     ref = (a.float() * a_s.repeat_interleave(32, 1)) @ W.t()
     plane, sp = pack_vq(idx, sg, s, q)
     out = torch.zeros(m, N, dtype=torch.bfloat16, device=dev)
@@ -1059,10 +1197,19 @@ def self_test(fns: dict, P: int = 512, n_rows: int = 256) -> dict:
         ms = {"vq": (1, 4, 8), "vqmc4": (9, 16),
               "vqs": (5, 77, getattr(fn, "mt", 128))}.get(tier, (17, 32))
         ag = 64 if getattr(fn, "sa64", False) else 32
+        is_i8 = getattr(fn, "i8", False)
+        is_f16 = getattr(fn, "f16_tab", False)
         for m in ms:
             desc, bufs, ref, tab = op_case(rows, K, m, P, gen, ag=ag,
-                                           bs=getattr(fn, "bs", False))
-            fn(desc, tab, rows, 1)
+                                           bs=getattr(fn, "bs", False),
+                                           i8=is_i8)
+            if is_i8:
+                tab_i8, cs = table_i8(tab)
+                fn(desc, tab_i8, rows, 1, cs=cs)
+            elif is_f16:
+                fn(desc, table_f16(tab), rows, 1)
+            else:
+                fn(desc, tab, rows, 1)
             torch.cuda.synchronize()
             rel = float((bufs[4].float() - ref).norm() / ref.norm())
             out[(tier, K, m)] = rel

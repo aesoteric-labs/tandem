@@ -34,7 +34,7 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 _DEV = os.getenv("VLLM_MOE_W2_CPU_HELPER", "").strip()
-BUCKETS = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32)
+BUCKETS = (1, 2, 3, 4, 6, 8, 12, 16, 18, 24, 30, 32, 36, 48, 64)
 
 
 def enabled() -> bool:
@@ -231,11 +231,13 @@ class Helper:
                 vfns = moe_w2_vq.make_launchers((H, I), P, tiers=("vq",),
                                                 dot=dot)
                 worst = moe_w2_vq.self_test(vfns, P)
+                self.vq_tab_launch = (moe_w2_vq.table_f16(self.vq_tab)
+                                      if dot == "f16" else self.vq_tab)
                 self.fns = {}
                 for (_t, K), fn in vfns.items():
                     self.fns[("w2", K)] = (
                         lambda d, n_rows, pairs, stream, f=fn:
-                        f(d, self.vq_tab, n_rows, pairs, stream))
+                        f(d, self.vq_tab_launch, n_rows, pairs, stream))
                 self.native = True
                 self.kind = f"VQ {dot}, parity {max(worst.values()):.1e}"
             else:
@@ -385,7 +387,8 @@ class Helper:
                    and cb._G1 == 32 and cb._A32_DIRECT
                    and H % 32 == 0 and x.stride(1) == 1)
         if qgather:
-            cb._quant_gather(sorted_ids, x, a1, as1, T * kc, kc, H)
+            cb._quant_gather(sorted_ids, x, a1, as1, T * kc, kc, H,
+                             num_post=num_post)
         else:
             xq = torch.zeros((T + 1, H), dtype=torch.float8_e4m3fn, device=dev)
             xs = torch.zeros((T + 1, H // 32), dtype=torch.float32, device=dev)
@@ -422,7 +425,7 @@ class Helper:
                      or a2.dtype == torch.float8_e4m3fn)
                 and self.limit is not None
                 and cb._SWIGLU_CLAMP_FP32 and cb._G2 == 32 and I % 32 == 0):
-            cb._silu_clamp_quant(c13, a2, as2, self.limit)
+            cb._silu_clamp_quant(c13, a2, as2, self.limit, num_post=num_post)
         else:
             act = torch.empty((slots, I), dtype=torch.bfloat16, device=dev)
             if self.limit is None:
