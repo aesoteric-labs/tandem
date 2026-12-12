@@ -1003,6 +1003,38 @@ def helper_own(layer_key: int):
     return _S.g_snap[i], _S.g_fb[i:i + 1]
 
 
+def helper_prefill_active(layer_key: int) -> bool:
+    """True when the warm-set helper GPU can run pipelined prefill for
+    `layer_key` alongside the main GPU."""
+    from vllm.model_executor.layers.quantization.utils import moe_w2_helper
+    return (
+        on()
+        and _S.helper is not None
+        and _S.g_own is not None
+        and _S.g_fb is not None
+        and layer_key in _S.key_idx
+        and moe_w2_helper.prefill_enabled()
+        and _S.helper.prefill_ready()
+    )
+
+
+def helper_prefill_engine():
+    """Return the armed Helper instance (or None)."""
+    return _S.helper
+
+
+def helper_prefill_layer_idx(layer_key: int) -> int:
+    return _S.key_idx[layer_key]
+
+
+def helper_prefill_own_host(layer_key: int):
+    """Host pinned [E] int32 ownership row for `layer_key` when helper prefill
+    is active, else None (used by btier._pf_issue to skip helper experts)."""
+    if not helper_prefill_active(layer_key):
+        return None
+    return _S.g_own[_S.key_idx[layer_key]]
+
+
 def rowmap(layer_key: int):
     """[E] i32 device pinned-row map of a planes-files layer (DIRECT reads
     host row rmap[e]; -1 = cold, always a CPU expert), else None."""
@@ -1200,6 +1232,8 @@ class _DynHelper:
                 logger.warning_once("moe_w2 dynamic helper pass failed: %s", e)
 
     def _pass(self, decay: float) -> None:
+        if getattr(self.h, "prefill_in_flight", None) and self.h.prefill_in_flight():
+            return
         np = self.np
         with torch.cuda.device(self.bt.dev), torch.cuda.stream(self.side):
             self.cnt_h.copy_(_S.g_cnt, non_blocking=True)

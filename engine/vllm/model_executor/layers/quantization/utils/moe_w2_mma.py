@@ -135,6 +135,17 @@ __device__ __forceinline__ u32 dec4n_e4m3(u32 v) {
   return mag | (sgn & 0x80808080u);
 }
 
+// e2m1 nibbles (16 bits: n0..n3, k4 order) -> 4 packed signed int8 bytes
+// holding exact 2 * e2m1 in [-12, +12]; the 0.5 factor folds into the per-32
+// UE8M0 weight scale (zero quantization error, zero LUT loads).
+__device__ __forceinline__ u32 dec4n_s8(u32 v) {
+  const u32 sel = v & 0x7777u;
+  const u32 pos = prmt(0x03020100u, 0x0c080604u, sel);
+  const u32 neg = prmt(0xfdfeff00u, 0xf4f8fafcu, sel);
+  const u32 msk = prmt(v, v << 4, 0x9d8cu);
+  return (pos & ~msk) | (neg & msk);
+}
+
 // e2m1 nibbles -> f16x2 words A = (n1, n3), B = (n0, n2) (k is permuted
 // to match: activations use e4m3x4_f16 of bytes (e1, e3, e0, e2))
 __device__ __forceinline__ void dec4n_f16(u32 v, u32 &a, u32 &b) {
@@ -508,19 +519,347 @@ def _launcher(fn, K, nb, wk, fallback=None, dot="f16", tier="w2"):
     return launch
 
 
+# ---- prefill: shared-memory W4A8-INT8 kernel (tier "w4s") -----------------
+# One CTA = NB 16-row blocks x up to MT tokens of one descriptor. Per 64-k
+# block a cp.async S-stage pipeline brings the fragment-major W4 nibble plane
+# (512 B/block), int8 activations (64 B/row, XOR-swizzled), f32 per-32
+# activation scales (8 B/row), and UE8M0 weight scales (32 B/block) into smem.
+# Each 16-row weight block is decoded ONCE via dec4n_s8 to exact 2 * e2m1 in
+# [-12, +12] (with 0.5 folded into the UE8M0 weight scale) and reused across
+# all WT token warps via mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32
+# (309.7 TOPS vs 77.4 TFLOPS F16->F32 on SM86, eliminating 4x-8x weight
+# reloads from M<=4 micro-batch dispatch).
+_SRC_W4_SMEM = r"""
+__device__ __forceinline__ void w4_cp16(void *s, const void *g) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((u32)__cvta_generic_to_shared(s)), "l"(g));
+}
+__device__ __forceinline__ void w4_cp8(void *s, const void *g) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"((u32)__cvta_generic_to_shared(s)), "l"(g));
+}
+__device__ __forceinline__ void w4_cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N> __device__ __forceinline__ void w4_cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+
+__device__ __forceinline__ void w4_mma_i8(int (&c)[4], u32 a0, u32 a1, u32 a2,
+                                          u32 a3, u32 b0, u32 b1) {
+  c[0] = c[1] = c[2] = c[3] = 0;
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+template <int K, int NB, int MT, int WR, int WT, int S, int SA64>
+__device__ __forceinline__ void w4s_i8(const u64 *descs) {
+  static_assert(S >= 3, "pipeline depth");
+  constexpr int NW = WR * WT, NTH = 32 * NW, KB = K / 64, G = K / 32, BB = 512;
+  constexpr int JB = NB / WR, NTW = MT / 8 / WT, AST = 64;
+  constexpr int SC = NB * BB, SA = MT * AST, SAS = MT * 8, SW = NB * 32;
+  constexpr int SS = SC + SA + SAS + SW;
+  constexpr size_t WD_B = (size_t)2 * NB * 2 * 32 * 16;
+  constexpr size_t RS_B = (size_t)2 * NB * 32 * 4;
+  extern __shared__ __align__(16) u8 sm[];
+  uint4 *Wd = (uint4 *)sm;                                   // [2][NB][2][32]
+  float *Rs = (float *)(sm + WD_B);                          // [2][NB][2][16]
+  u8 *St = sm + WD_B + RS_B;                                 // [S][SS]
+  const u64 *d = descs + blockIdx.y * 6;
+  const int m = (int)d[5];
+  if (m <= 0) return;
+  const u8 *A = (const u8 *)d[0];
+  const float *AS = (const float *)d[1];
+  const u8 *W = (const u8 *)d[2];
+  const u8 *WS = (const u8 *)d[3];
+  u16 *Cout = (u16 *)d[4];
+  const int n_rows = gridDim.x * NB * 16;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int gid = lane >> 2, tid = lane & 3;
+  const int nb0 = blockIdx.x * NB;
+  const int wr = warp % WR, wt = warp / WR;
+  auto issue = [&](int kb) {
+    u8 *st = St + (kb % S) * SS;
+    for (int i = threadIdx.x; i < NB * 32; i += NTH) {
+      const int j = i >> 5, c = i & 31;
+      w4_cp16(st + j * BB + c * 16,
+              W + ((size_t)(nb0 + j) * KB + kb) * BB + c * 16);
+    }
+    for (int i = threadIdx.x; i < MT * 4; i += NTH) {
+      const int t = i >> 2, c = i & 3;
+      if (t < m)
+        w4_cp16(st + SC + t * AST + ((c ^ (t & 2)) * 16),
+                A + (size_t)t * K + kb * 64 + c * 16);
+    }
+    for (int t = threadIdx.x; t < MT; t += NTH)
+      if (t < m) w4_cp8(st + SC + SA + t * 8, AS + (size_t)t * G + kb * 2);
+    for (int i = threadIdx.x; i < NB * 2; i += NTH) {
+      const int j = i >> 1, c = i & 1;
+      w4_cp16(st + SC + SA + SAS + j * 32 + c * 16,
+              WS + ((size_t)(nb0 + j) * G + kb * 2 + c) * 16);
+    }
+  };
+  auto decode = [&](int kb) {
+    const u8 *st = St + (kb % S) * SS;
+    const int buf = kb & 1;
+#pragma unroll
+    for (int j = warp; j < NB; j += NW) {
+      const uint4 w = *(const uint4 *)(st + j * BB + lane * 16);
+      const u32 ww[4] = {w.x, w.y, w.z, w.w};
+      u32 a[2][2][2];
+#pragma unroll
+      for (int h = 0; h < 2; ++h)
+#pragma unroll
+        for (int f = 0; f < 2; ++f)
+#pragma unroll
+          for (int t = 0; t < 2; ++t) {
+            const u32 v = (ww[t * 2 + h] >> (16 * f)) & 0xffffu;
+            a[h][f][t] = dec4n_s8(v);
+          }
+      Wd[((buf * NB + j) * 2 + 0) * 32 + lane] =
+          make_uint4(a[0][0][0], a[0][0][1], a[0][1][0], a[0][1][1]);
+      Wd[((buf * NB + j) * 2 + 1) * 32 + lane] =
+          make_uint4(a[1][0][0], a[1][0][1], a[1][1][0], a[1][1][1]);
+      if (lane < 16) {
+        const u8 *s = st + SC + SA + SAS + j * 32;
+        Rs[((buf * NB + j) * 2 + 0) * 16 + lane] = 0.5f * ue8m0((u32)s[lane]);
+        Rs[((buf * NB + j) * 2 + 1) * 16 + lane] = 0.5f * ue8m0((u32)s[16 + lane]);
+      }
+    }
+  };
+  const int live = min(NTW, max(0, (m - 8 * wt * NTW + 7) / 8));
+  float acc[NTW][JB][4];
+#pragma unroll
+  for (int q = 0; q < NTW; ++q)
+#pragma unroll
+    for (int j = 0; j < JB; ++j)
+      acc[q][j][0] = acc[q][j][1] = acc[q][j][2] = acc[q][j][3] = 0.f;
+#pragma unroll
+  for (int s = 0; s < S - 1; ++s) {
+    if (s < KB) issue(s);
+    w4_cp_commit();
+  }
+  w4_cp_wait<S - 2>();
+  __syncthreads();
+  decode(0);
+  for (int kb = 0; kb < KB; ++kb) {
+    w4_cp_wait<S - 3>();
+    __syncthreads();
+    if (kb + S - 1 < KB) issue(kb + S - 1);
+    w4_cp_commit();
+    if (live > 0) {
+      const int buf = kb & 1;
+      const u8 *st = St + (kb % S) * SS;
+      uint4 f[JB][2];
+      float r[JB][2][2];
+#pragma unroll
+      for (int jj = 0; jj < JB; ++jj) {
+        const int j = wr * JB + jj;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          f[jj][h] = Wd[((buf * NB + j) * 2 + h) * 32 + lane];
+          r[jj][h][0] = Rs[((buf * NB + j) * 2 + h) * 16 + gid];
+          r[jj][h][1] = Rs[((buf * NB + j) * 2 + h) * 16 + gid + 8];
+        }
+      }
+#pragma unroll
+      for (int q = 0; q < NTW; ++q) {
+        if (q >= live) break;
+        const int n = wt * NTW + q;
+        const int row = 8 * n + gid;
+        const u8 *a_row = st + SC + row * AST;
+        const float *sp = (const float *)(st + SC + SA) + (8 * n + tid * 2) * 2;
+        u32 b[4];
+        float sa[2][2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          b[2 * h + 0] = *(const u32 *)(a_row + (((2 * h + 0) ^ (row & 2)) * 16) + tid * 4);
+          b[2 * h + 1] = *(const u32 *)(a_row + (((2 * h + 1) ^ (row & 2)) * 16) + tid * 4);
+          sa[h][0] = sp[h];
+          sa[h][1] = sp[2 + h];
+        }
+#pragma unroll
+        for (int jj = 0; jj < JB; ++jj) {
+          if (SA64) {
+            int p0[4], p1[4];
+            w4_mma_i8(p0, f[jj][0].x, f[jj][0].y, f[jj][0].z, f[jj][0].w, b[0], b[1]);
+            w4_mma_i8(p1, f[jj][1].x, f[jj][1].y, f[jj][1].z, f[jj][1].w, b[2], b[3]);
+            acc[q][jj][0] = fmaf(fmaf((float)p1[0], r[jj][1][0], (float)p0[0] * r[jj][0][0]), sa[0][0], acc[q][jj][0]);
+            acc[q][jj][1] = fmaf(fmaf((float)p1[1], r[jj][1][0], (float)p0[1] * r[jj][0][0]), sa[0][1], acc[q][jj][1]);
+            acc[q][jj][2] = fmaf(fmaf((float)p1[2], r[jj][1][1], (float)p0[2] * r[jj][0][1]), sa[0][0], acc[q][jj][2]);
+            acc[q][jj][3] = fmaf(fmaf((float)p1[3], r[jj][1][1], (float)p0[3] * r[jj][0][1]), sa[0][1], acc[q][jj][3]);
+          } else {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+              int p[4];
+              w4_mma_i8(p, f[jj][h].x, f[jj][h].y, f[jj][h].z, f[jj][h].w, b[2 * h], b[2 * h + 1]);
+              acc[q][jj][0] = fmaf((float)p[0], sa[h][0] * r[jj][h][0], acc[q][jj][0]);
+              acc[q][jj][1] = fmaf((float)p[1], sa[h][1] * r[jj][h][0], acc[q][jj][1]);
+              acc[q][jj][2] = fmaf((float)p[2], sa[h][0] * r[jj][h][1], acc[q][jj][2]);
+              acc[q][jj][3] = fmaf((float)p[3], sa[h][1] * r[jj][h][1], acc[q][jj][3]);
+            }
+          }
+        }
+      }
+    }
+    if (kb + 1 < KB) decode(kb + 1);
+  }
+#pragma unroll
+  for (int q = 0; q < NTW; ++q) {
+    const int n = wt * NTW + q;
+    const int t0 = 8 * n + tid * 2, t1 = t0 + 1;
+#pragma unroll
+    for (int jj = 0; jj < JB; ++jj) {
+      const int row = (nb0 + wr * JB + jj) * 16 + gid;
+      if (t0 < m) {
+        Cout[(size_t)t0 * n_rows + row] = bf16(acc[q][jj][0]);
+        Cout[(size_t)t0 * n_rows + row + 8] = bf16(acc[q][jj][2]);
+      }
+      if (t1 < m) {
+        Cout[(size_t)t1 * n_rows + row] = bf16(acc[q][jj][1]);
+        Cout[(size_t)t1 * n_rows + row + 8] = bf16(acc[q][jj][3]);
+      }
+    }
+  }
+}
+"""
+
+_ENTRY_W4_SMEM_I8 = r"""
+extern "C" __global__ void __launch_bounds__({threads}, 1)
+{name}(const u64 *descs) {{ w4s_i8<{K}, {NB}, {MT}, {WR}, {WT}, {S}, {SA64}>(descs); }}
+"""
+
+# (NB, MT, WR, WT, S): 256 rows x 128 tokens, 8 warps (4 x 2), 3 stages
+# -> 90,624 B smem (< 99 KiB SM86 limit), 0 register spills
+_W4_SMEM_CFG_ENV = os.getenv("VLLM_MOE_W2_W4_SMEM_CFG")
+W4_SMEM_CFG = tuple(
+    int(x) for x in (_W4_SMEM_CFG_ENV or "16,128,4,2,3").split(",")
+)
+
+
+def w4_smem_bytes(nb: int, mt: int, s: int) -> int:
+    return (2 * nb * 64 * 16
+            + 2 * nb * 32 * 4
+            + s * (nb * 512 + mt * 64 + mt * 8 + nb * 32))
+
+
+def make_launchers_w4_smem_i8(ks, cfg=None, sa64: bool = False) -> dict:
+    """{("w4s", K): fn(desc, n_rows, pairs, stream=None)}: shared-memory
+    decode-once W4A8-INT8 prefill kernel (exact 2*e2m1 s8 x a32_i8 s8 -> s32
+    via mma.sync.m16n8k32). Descriptors carry m <= MT rows; n_rows a multiple
+    of 16 * NB."""
+    from vllm.model_executor.layers.quantization.utils import moe_w2_cubit
+    torch.zeros(1, device="cuda")
+    cap = torch.cuda.get_device_capability()
+    nb, mt, wr, wt, st = cfg or W4_SMEM_CFG
+    assert nb % wr == 0 and mt % (8 * wt) == 0 and st >= 3
+    arch = os.getenv("VLLM_MOE_W2_MMA_ARCH") or f"sm_{cap[0]}{cap[1]}"
+    src = _SRC + _SRC_W4_SMEM
+    names = {}
+    for k in ks:
+        if k % 64:
+            continue
+        name = (f"moe_w4si8_k{k}_nb{nb}_mt{mt}_wr{wr}_wt{wt}_s{st}"
+                f"_a{int(sa64)}")
+        names[("w4s", k)] = name
+        src += _ENTRY_W4_SMEM_I8.format(
+            threads=32 * wr * wt, name=name, K=k, NB=nb, MT=mt, WR=wr, WT=wt,
+            S=st, SA64=int(sa64))
+    img = _compile(src, arch)
+    cu = moe_w2_cubit._driver()
+    mod = ctypes.c_void_p()
+    moe_w2_cubit._ck(cu.cuModuleLoadData(ctypes.byref(mod), img),
+                     "cuModuleLoadData moe_w2_mma w4s_i8")
+    _modules.append((mod, img))
+    sb = w4_smem_bytes(nb, mt, st)
+    fns = {}
+    for key, name in names.items():
+        fn = ctypes.c_void_p()
+        moe_w2_cubit._ck(cu.cuModuleGetFunction(ctypes.byref(fn), mod,
+                                                name.encode()),
+                         f"cuModuleGetFunction {name}")
+        # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+        moe_w2_cubit._ck(cu.cuFuncSetAttribute(fn, 8, sb), f"smem {name}")
+        fns[key] = _launcher_w4_smem_i8(fn, key[1], nb, 32 * wr * wt, sb)
+        fns[key].dot, fns[key].i8 = "s8", True
+        fns[key].mt, fns[key].sa64 = mt, sa64
+    return fns
+
+
+def _launcher_w4_smem_i8(fn, K, nb, threads, sb):
+    from vllm.model_executor.layers.quantization.utils import moe_w2_cubit
+    cu = moe_w2_cubit._driver()
+    rows = 16 * nb
+
+    def launch(desc, n_rows, pairs, stream=None):
+        if n_rows % rows:
+            raise ValueError(
+                f"moe_w2_mma w4s_i8: n_rows={n_rows} not a multiple of {rows}")
+        if stream is None:
+            stream = torch.cuda.current_stream().cuda_stream
+        elif not isinstance(stream, int):
+            stream = stream.value or 0
+        arg = ctypes.c_uint64(desc.data_ptr())
+        argv = (ctypes.c_void_p * 1)(ctypes.cast(ctypes.byref(arg),
+                                                 ctypes.c_void_p))
+        moe_w2_cubit._ck(cu.cuLaunchKernel(fn, n_rows // rows, pairs, 1,
+                                           threads, 1, 1, sb, stream, argv,
+                                           None), "launch moe_w2_mma w4s_i8")
+
+    launch.tier, launch.K, launch.rows = "w4s", K, rows
+    launch.fp8, launch.native = False, True
+    return launch
+
+
+def op_case_w4_i8(k: int, n_rows: int, m_rows: int, seed: int = 7,
+                  ag: int = 32, dev: str = "cuda"):
+    """One W4A8-INT8 pair: fragment-major e2m1 nibbles + packed UE8M0 scales +
+    per-ag int8 activations -> (desc, bufs, f32 ref [m_rows, n_rows])."""
+    from vllm.model_executor.layers.quantization.utils import moe_w2_planes as P
+    with torch.device("cpu"):
+        g = torch.Generator().manual_seed(seed)
+        sexp = torch.randint(120, 132, (n_rows, k // 32), dtype=torch.uint8,
+                             generator=g)
+        nib = torch.randint(0, 16, (n_rows, k), dtype=torch.uint8, generator=g)
+        a_i8 = torch.randint(-127, 128, (m_rows, k), generator=g).to(torch.int8)
+        a_s = (torch.exp2(torch.randint(-4, 4, (m_rows, k // ag),
+                                        generator=g).float()) / 127.0)
+        a_s = a_s.repeat_interleave(ag // 32, 1).contiguous()
+        scale = torch.exp2(sexp.float() - 127.0).repeat_interleave(32, 1)
+        w = P._E2M1_VALS.float().cpu()[nib.long()] * scale
+        ref = (a_i8.float() * a_s.repeat_interleave(32, 1)) @ w.T
+        plane = P.pack_fp4_fragment_major(nib)
+        sc = P.pack_scales(sexp)
+        target = torch.device(dev)
+        a_d, as_d = a_i8.to(target), a_s.to(target)
+        p_d, sc_d = plane.to(target), sc.to(target)
+        out = torch.zeros(m_rows, n_rows, dtype=torch.bfloat16, device=target)
+        desc = torch.tensor(
+            [a_d.data_ptr(), as_d.data_ptr(), p_d.data_ptr(), sc_d.data_ptr(),
+             out.data_ptr(), m_rows],
+            dtype=torch.int64, device=target,
+        )
+        return desc, (a_d, as_d, p_d, sc_d, out), ref
+
+
 def self_test(fns: dict, ks, n_rows: int = 256) -> dict:
     """Boot parity gate for the native launchers (each tier at its m range),
     same reference and threshold as moe_w2_triton.self_test."""
     from vllm.model_executor.layers.quantization.utils import moe_w2_triton
-    ms = {"w2": (1, 4, 8), "w2mc4": (9, 16), "w4": (1, 4)}
+    ms = {"w2": (1, 4, 8), "w2mc4": (9, 16), "w4": (1, 4),
+          "w4s": (5, 77, 128)}
     out = {}
     for (tier, k), fn in fns.items():
         if k not in ks:
             continue
-        for m in ms[tier]:
-            desc, bufs, ref = moe_w2_triton.op_case(
-                "w4" if tier == "w4" else "w2", k, n_rows, m)
-            fn(desc, n_rows, 1)
+        rows = max(n_rows, getattr(fn, "rows", 0))
+        tier_ms = ((5, 77, getattr(fn, "mt", 128))
+                   if tier == "w4s" else ms[tier])
+        for m in tier_ms:
+            if tier == "w4s":
+                ag = 64 if getattr(fn, "sa64", False) else 32
+                desc, bufs, ref = op_case_w4_i8(k, rows, m, ag=ag)
+            else:
+                desc, bufs, ref = moe_w2_triton.op_case(
+                    "w4" if tier == "w4" else "w2", k, rows, m)
+            fn(desc, rows, 1)
             torch.cuda.synchronize()
             w = moe_w2_triton.worst_rel(bufs[4], ref)
             out[(tier, k, m)] = w

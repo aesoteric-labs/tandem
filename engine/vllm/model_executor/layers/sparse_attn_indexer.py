@@ -56,6 +56,89 @@ logger = init_logger(__name__)
 MXFP4_BLOCK_SIZE = 32
 
 
+def _adaptive_index_enabled(device: torch.device) -> bool:
+    """TANDEM_SM86_ADAPTIVE_INDEX: default 1 on SM86 (RTX A6000 / GA102),
+    enabling exact short-context causal prefill bypass (when
+    max_local_total_seq_lens <= topk_tokens and not candidate_write) and
+    compact candidate-only scoring + top-k."""
+    v = os.getenv("TANDEM_SM86_ADAPTIVE_INDEX")
+    if v is not None:
+        return v == "1"
+    return (
+        device.type == "cuda"
+        and torch.cuda.get_device_capability(device) == (8, 6)
+    )
+
+
+@triton.jit
+def _fill_causal_topk_prefill_kernel(
+    ks_ptr,
+    ke_ptr,
+    out_ptr,
+    out_stride0,
+    out_stride1,
+    num_rows,
+    topk_tokens,
+    BLOCK: tl.constexpr,
+):
+    """Fill exact causal request-local indices 0..(ke[r]-ks[r]-1) padded with
+    -1 when every row's causal length is <= topk_tokens, bypassing K-cache
+    gather, FP8->FP16 MQA dot-products, and top-k sorting completely."""
+    row = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1)
+    if row >= num_rows:
+        return
+    ks = tl.load(ks_ptr + row)
+    ke = tl.load(ke_ptr + row)
+    row_len = tl.maximum(ke - ks, 0)
+    cols = tile * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < topk_tokens
+    vals = tl.where(cols < row_len, cols, -1).to(tl.int32)
+    tl.store(
+        out_ptr + row * out_stride0 + cols * out_stride1,
+        vals,
+        mask=mask,
+    )
+
+
+def _fill_causal_topk_prefill(
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+    topk_indices: torch.Tensor,
+    topk_tokens: int,
+) -> None:
+    """Exact short-context causal prefill bypass: write 0..row_len-1 padded
+    with -1 into `topk_indices` (request-local offsets matching
+    ops.top_k_per_row_prefill)."""
+    num_rows = topk_indices.shape[0]
+    if num_rows == 0 or topk_tokens == 0:
+        return
+    if not topk_indices.is_cuda:
+        row_lens = (cu_seqlen_ke[:num_rows] - cu_seqlen_ks[:num_rows]).clamp_min(0)
+        cols = torch.arange(topk_tokens, dtype=torch.int32, device=topk_indices.device)
+        vals = torch.where(
+            cols.unsqueeze(0) < row_lens.unsqueeze(1),
+            cols.unsqueeze(0),
+            torch.tensor(-1, dtype=torch.int32, device=topk_indices.device),
+        )
+        topk_indices.copy_(vals)
+        return
+    block = 256
+    _fill_causal_topk_prefill_kernel[
+        (num_rows, triton.cdiv(topk_tokens, block))
+    ](
+        cu_seqlen_ks,
+        cu_seqlen_ke,
+        topk_indices,
+        topk_indices.stride(0),
+        topk_indices.stride(1),
+        num_rows,
+        topk_tokens,
+        BLOCK=block,
+        num_warps=4,
+    )
+
+
 def _assert_cutedsl_dcp_merge_supported(
     logits: torch.Tensor,
     topk_indices: torch.Tensor,
@@ -480,9 +563,12 @@ def sparse_attn_indexer(
     # fill.
     if not skip_topk_buffer_clear:
         topk_indices_buffer[: hidden_states.shape[0]] = -1
+    adaptive_index = _adaptive_index_enabled(hidden_states.device)
+    cand_env = os.getenv("TANDEM_SM86_CANDIDATE_INDEX")
+    cand_enabled = (cand_env == "1") or (cand_env is None and adaptive_index)
     candidate_backend = None
     if (
-        os.getenv("TANDEM_SM86_CANDIDATE_INDEX") == "1"
+        cand_enabled
         and candidate_blocks is not None
         and not candidate_write
         and candidate_block_size == 8
@@ -533,6 +619,48 @@ def sparse_attn_indexer(
             cu_seqlen_ks = chunk.cu_seqlen_ks
             cu_seqlen_ke = chunk.cu_seqlen_ke
             assert chunk.local_cu_seq_lens is not None
+            deinterleave_idx = chunk.pcp_deinterleave_idx
+            q_slice = q_quant[chunk.token_start : chunk.token_end]
+            topk_indices = topk_indices_buffer[
+                chunk.token_start : chunk.token_end, :topk_tokens
+            ]
+
+            if chunk.local_total_seq_lens == 0 or q_slice.shape[0] == 0:
+                logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
+                topk_indices.fill_(-1)
+                if deinterleave_idx is None:
+                    _merge_dcp_topk_global(
+                        logits,
+                        topk_indices,
+                        topk_tokens,
+                        dcp_rank,
+                        dcp_world_size,
+                        cp_kv_cache_interleave_size,
+                        row_starts=chunk.cu_seqlen_ks,
+                    )
+                continue
+
+            # Exact short-context causal bypass (TANDEM_SM86_ADAPTIVE_INDEX):
+            # when every row's causal length is <= topk_tokens and we do not
+            # need to publish candidate_blocks, all causal positions 0..len-1
+            # are in the top-k; skip K-gather, MQA logits, and top-k sort.
+            if (
+                adaptive_index
+                and not candidate_write
+                and dcp_world_size == 1
+                and deinterleave_idx is None
+                and chunk.max_local_total_seq_lens <= topk_tokens
+                and (
+                    candidate_blocks is None
+                    or candidate_blocks.shape[1] * candidate_block_size
+                    >= chunk.max_local_total_seq_lens
+                )
+            ):
+                _fill_causal_topk_prefill(
+                    cu_seqlen_ks, cu_seqlen_ke, topk_indices, topk_tokens
+                )
+                continue
+
             k_quant = k_quant_full[: chunk.max_local_total_seq_lens]
             k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
             if not chunk.skip_kv_gather and chunk.local_total_seq_lens > 0:
@@ -545,7 +673,6 @@ def sparse_attn_indexer(
                 )
 
             # PCP + DCP KV all-gather.
-            deinterleave_idx = chunk.pcp_deinterleave_idx
             if deinterleave_idx is not None:
                 # local_total_seq_lens is the PCP-padded extent here, so every
                 # rank contributes an identically shaped shard.
@@ -561,94 +688,107 @@ def sparse_attn_indexer(
                     out_scales,
                 )
 
-            q_slice = q_quant[chunk.token_start : chunk.token_end]
             q_scale_slice = (
                 q_scale[chunk.token_start : chunk.token_end]
                 if q_scale is not None
                 else None
             )
-            topk_indices = topk_indices_buffer[
-                chunk.token_start : chunk.token_end, :topk_tokens
-            ]
 
-            if chunk.local_total_seq_lens == 0 or q_slice.shape[0] == 0:
-                logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
-                topk_indices.fill_(-1)
+            # DeepGEMM scalar-type tags (zero-copy): MXFP4 values → int8
+            # (kPackedFP4), scales → int32 squeezed to 1-D kv_sf / 2-D q_sf.
+            if use_fp4_cache:
+                q_slice_cast = q_slice.view(torch.int8)
+                k_quant_cast = k_quant.view(torch.int8)
+                k_scale_cast = k_scale.view(torch.int32).squeeze(-1)
             else:
-                # DeepGEMM scalar-type tags (zero-copy): MXFP4 values → int8
-                # (kPackedFP4), scales → int32 squeezed to 1-D kv_sf / 2-D q_sf.
-                if use_fp4_cache:
-                    q_slice_cast = q_slice.view(torch.int8)
-                    k_quant_cast = k_quant.view(torch.int8)
-                    k_scale_cast = k_scale.view(torch.int32).squeeze(-1)
-                else:
-                    q_slice_cast = q_slice
-                    k_quant_cast = k_quant
-                    k_scale_cast = k_scale.view(torch.float32).squeeze(-1)
-                candidate_logits = None
-                if candidate_backend is not None:
-                    candidate_logits = candidate_backend.prefill(
-                        q_slice_cast, k_quant_cast, k_scale_cast,
-                        weights[chunk.token_start : chunk.token_end], cu_seqlen_ks,
-                        cu_seqlen_ke, candidate_blocks[chunk.token_start : chunk.token_end],
-                    )
-                if candidate_logits is not None:
-                    logits = candidate_logits
-                elif current_platform.is_xpu():
-                    if q_scale_slice is not None:
-                        raise RuntimeError("XPU fp8_mqa_logits does not support FP4 Q")
-                    logits = torch.ops.vllm.xpu_fp8_mqa_logits(
-                        q_slice_cast,
-                        k_quant_cast,
-                        k_scale_cast,
-                        weights[chunk.token_start : chunk.token_end],
-                        cu_seqlen_ks,
-                        cu_seqlen_ke,
-                    )
-                else:
-                    logits = fp8_fp4_mqa_logits(
-                        (q_slice_cast, q_scale_slice),
-                        (k_quant_cast, k_scale_cast),
-                        weights[chunk.token_start : chunk.token_end],
-                        cu_seqlen_ks,
-                        cu_seqlen_ke,
-                        clean_logits=False,
-                    )
-                num_rows = logits.shape[0]
-                if candidate_blocks is not None:
-                    # Two-level selection (v4.1): the candidate source
-                    # publishes its top blocks; later indexers mask their
-                    # scores to them. Both before the row top-k.
-                    chunk_candidates = candidate_blocks[
-                        chunk.token_start : chunk.token_end
-                    ]
-                    if candidate_write:
-                        _select_candidate_blocks(
-                            logits,
-                            cu_seqlen_ks,
-                            cu_seqlen_ke,
-                            chunk_candidates.shape[1],
-                            candidate_block_size,
-                            chunk_candidates,
-                        )
-                    elif candidate_logits is None:
-                        _apply_candidate_mask(
-                            logits,
-                            cu_seqlen_ks,
-                            cu_seqlen_ke,
-                            chunk_candidates,
-                            candidate_block_size,
-                        )
-                ops.top_k_per_row_prefill(
-                    logits,
+                q_slice_cast = q_slice
+                k_quant_cast = k_quant
+                k_scale_cast = k_scale.view(torch.float32).squeeze(-1)
+
+            # Compact candidate-only scoring + top-k (eliminates dense
+            # [M, width] logit buffer at 256K-1M context lengths).
+            if (
+                candidate_backend is not None
+                and dcp_world_size == 1
+                and deinterleave_idx is None
+                and candidate_backend.prefill_topk(
+                    q_slice_cast,
+                    k_quant_cast,
+                    k_scale_cast,
+                    weights[chunk.token_start : chunk.token_end],
                     cu_seqlen_ks,
                     cu_seqlen_ke,
+                    candidate_blocks[chunk.token_start : chunk.token_end],
                     topk_indices,
-                    num_rows,
-                    logits.stride(0),
-                    logits.stride(1),
                     topk_tokens,
                 )
+            ):
+                continue
+
+            candidate_logits = None
+            if candidate_backend is not None:
+                candidate_logits = candidate_backend.prefill(
+                    q_slice_cast, k_quant_cast, k_scale_cast,
+                    weights[chunk.token_start : chunk.token_end], cu_seqlen_ks,
+                    cu_seqlen_ke, candidate_blocks[chunk.token_start : chunk.token_end],
+                )
+            if candidate_logits is not None:
+                logits = candidate_logits
+            elif current_platform.is_xpu():
+                if q_scale_slice is not None:
+                    raise RuntimeError("XPU fp8_mqa_logits does not support FP4 Q")
+                logits = torch.ops.vllm.xpu_fp8_mqa_logits(
+                    q_slice_cast,
+                    k_quant_cast,
+                    k_scale_cast,
+                    weights[chunk.token_start : chunk.token_end],
+                    cu_seqlen_ks,
+                    cu_seqlen_ke,
+                )
+            else:
+                logits = fp8_fp4_mqa_logits(
+                    (q_slice_cast, q_scale_slice),
+                    (k_quant_cast, k_scale_cast),
+                    weights[chunk.token_start : chunk.token_end],
+                    cu_seqlen_ks,
+                    cu_seqlen_ke,
+                    clean_logits=False,
+                )
+            num_rows = logits.shape[0]
+            if candidate_blocks is not None:
+                # Two-level selection (v4.1): the candidate source
+                # publishes its top blocks; later indexers mask their
+                # scores to them. Both before the row top-k.
+                chunk_candidates = candidate_blocks[
+                    chunk.token_start : chunk.token_end
+                ]
+                if candidate_write:
+                    _select_candidate_blocks(
+                        logits,
+                        cu_seqlen_ks,
+                        cu_seqlen_ke,
+                        chunk_candidates.shape[1],
+                        candidate_block_size,
+                        chunk_candidates,
+                    )
+                elif candidate_logits is None:
+                    _apply_candidate_mask(
+                        logits,
+                        cu_seqlen_ks,
+                        cu_seqlen_ke,
+                        chunk_candidates,
+                        candidate_block_size,
+                    )
+            ops.top_k_per_row_prefill(
+                logits,
+                cu_seqlen_ks,
+                cu_seqlen_ke,
+                topk_indices,
+                num_rows,
+                logits.stride(0),
+                logits.stride(1),
+                topk_tokens,
+            )
 
             if deinterleave_idx is None:
                 # Under the PCP path the top-k already ran over the whole
@@ -733,6 +873,8 @@ def sparse_attn_indexer(
             if use_fp4_cache
             else padded_q_quant_decode_tokens
         )
+        topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
+        compact_decode_done = False
         candidate_logits = None
         if current_platform.is_xpu():
             if padded_q_scale is not None:
@@ -758,80 +900,98 @@ def sparse_attn_indexer(
                 and decode_metadata.indices is None
             ):
                 ends_2d = seq_lens if seq_lens.ndim == 2 else seq_lens.unsqueeze(1)
-                candidate_logits = candidate_backend.decode(
-                    padded_q_quant_cast,
-                    kv_cache,
-                    weights[:num_padded_tokens],
-                    ends_2d,
-                    decode_metadata.block_table,
-                    candidate_blocks[:num_padded_tokens],
-                    max_model_len,
-                )
-            if candidate_logits is not None:
-                logits = candidate_logits
-            else:
-                logits = fp8_fp4_paged_mqa_logits(
-                    (padded_q_quant_cast, padded_q_scale),
-                    kv_cache,
-                    weights[:num_padded_tokens],
-                    seq_lens,
-                    decode_metadata.block_table,
-                    decode_metadata.schedule_metadata,
-                    max_model_len=max_model_len,
-                    clean_logits=False,
-                    indices=decode_metadata.indices,
-                )
-        num_rows = logits.shape[0]
-        if candidate_blocks is not None:
-            # Two-level selection (v4.1) on the decode logits; columns are
-            # request-local compressed positions. seq_lens is (B, next_n)
-            # for native spec decode (per-row effective lens) and (B, 1)
-            # otherwise.
-            vis = seq_lens.reshape(-1)
-            row_repeat = next_n if vis.numel() != num_rows else 1
-            vis = vis[:num_rows]
-            decode_candidates = candidate_blocks[:num_rows]
-            if candidate_write:
-                _select_candidate_blocks(
-                    logits,
-                    None,
-                    vis,
-                    decode_candidates.shape[1],
-                    candidate_block_size,
-                    decode_candidates,
-                    row_repeat,
-                )
-            elif candidate_logits is None:
-                _apply_candidate_mask(
-                    logits,
-                    None,
-                    vis,
-                    decode_candidates,
-                    candidate_block_size,
-                    row_repeat,
-                )
-        topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
+                if (
+                    decode_metadata.global_seq_lens is None
+                    and dcp_world_size == 1
+                    and candidate_backend.decode_topk(
+                        padded_q_quant_cast,
+                        kv_cache,
+                        weights[:num_padded_tokens],
+                        ends_2d,
+                        decode_metadata.block_table,
+                        candidate_blocks[:num_padded_tokens],
+                        max_model_len,
+                        topk_indices,
+                        topk_tokens,
+                    )
+                ):
+                    compact_decode_done = True
+                else:
+                    candidate_logits = candidate_backend.decode(
+                        padded_q_quant_cast,
+                        kv_cache,
+                        weights[:num_padded_tokens],
+                        ends_2d,
+                        decode_metadata.block_table,
+                        candidate_blocks[:num_padded_tokens],
+                        max_model_len,
+                    )
+            if not compact_decode_done:
+                if candidate_logits is not None:
+                    logits = candidate_logits
+                else:
+                    logits = fp8_fp4_paged_mqa_logits(
+                        (padded_q_quant_cast, padded_q_scale),
+                        kv_cache,
+                        weights[:num_padded_tokens],
+                        seq_lens,
+                        decode_metadata.block_table,
+                        decode_metadata.schedule_metadata,
+                        max_model_len=max_model_len,
+                        clean_logits=False,
+                        indices=decode_metadata.indices,
+                    )
+        if not compact_decode_done:
+            num_rows = logits.shape[0]
+            if candidate_blocks is not None:
+                # Two-level selection (v4.1) on the decode logits; columns are
+                # request-local compressed positions. seq_lens is (B, next_n)
+                # for native spec decode (per-row effective lens) and (B, 1)
+                # otherwise.
+                vis = seq_lens.reshape(-1)
+                row_repeat = next_n if vis.numel() != num_rows else 1
+                vis = vis[:num_rows]
+                decode_candidates = candidate_blocks[:num_rows]
+                if candidate_write:
+                    _select_candidate_blocks(
+                        logits,
+                        None,
+                        vis,
+                        decode_candidates.shape[1],
+                        candidate_block_size,
+                        decode_candidates,
+                        row_repeat,
+                    )
+                elif candidate_logits is None:
+                    _apply_candidate_mask(
+                        logits,
+                        None,
+                        vis,
+                        decode_candidates,
+                        candidate_block_size,
+                        row_repeat,
+                    )
 
-        # The backend comes from the layer (config is only readable at model
-        # construction); dispatchers are cached per backend.
-        get_indexer_topk(topk_backend)(
-            logits,
-            seq_lens,
-            next_n,
-            topk_indices,
-            topk_tokens,
-            attn_metadata_narrowed.max_seq_len,
-        )
-
-        if decode_metadata.global_seq_lens is not None:
-            _merge_dcp_topk_global(
+            # The backend comes from the layer (config is only readable at model
+            # construction); dispatchers are cached per backend.
+            get_indexer_topk(topk_backend)(
                 logits,
+                seq_lens,
+                next_n,
                 topk_indices,
                 topk_tokens,
-                dcp_rank,
-                dcp_world_size,
-                cp_kv_cache_interleave_size,
+                attn_metadata_narrowed.max_seq_len,
             )
+
+            if decode_metadata.global_seq_lens is not None:
+                _merge_dcp_topk_global(
+                    logits,
+                    topk_indices,
+                    topk_tokens,
+                    dcp_rank,
+                    dcp_world_size,
+                    cp_kv_cache_interleave_size,
+                )
 
         if needs_padded_path:
             # if padded, we need to unpack
