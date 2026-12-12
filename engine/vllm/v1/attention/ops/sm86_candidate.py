@@ -74,6 +74,7 @@ _COMPACT_IDX_MASK = tl.constexpr((1 << 24) - 1)
 _COMPACT_VALID_BIT = tl.constexpr(1 << 56)
 _COMPACT_IDX_MASK_PY = (1 << 24) - 1
 _COMPACT_VALID_BIT_PY = 1 << 56
+_COMPACT_TOPK_MAX_SCRATCH_BYTES = 256 * 1024 * 1024  # 256 MiB peak temp VRAM cap
 
 
 @triton.jit
@@ -186,37 +187,86 @@ def _launch(q, k, scale, w, starts, ends, c, table, width, page):
     return out
 
 
+def _compact_chunk_rows(
+    compact_w: int,
+    topk_tokens: int,
+    draft: int = 1,
+    max_scratch_bytes: int = _COMPACT_TOPK_MAX_SCRATCH_BYTES,
+) -> int:
+    """Choose row chunk size for `_launch_compact_topk` so peak temporary
+    VRAM (`keys` + `torch.topk` values/indices + internal scratch) stays
+    <= `max_scratch_bytes`, aligned to whole `draft` batches."""
+    k_sel = min(max(int(topk_tokens), 0), compact_w)
+    # Per-row peak temporary VRAM:
+    #   keys [chunk_m, compact_w] int64      : compact_w * 8 B
+    #   torch.topk values + indices int64    : 2 * k_sel * 8 B
+    #   torch.topk CUDA radix/CUB + align    : ~2 * k_sel B (~4 KiB headroom at k=2048)
+    bytes_per_row = max((compact_w + 2 * k_sel) * 8 + 2 * k_sel, 1)
+    draft = max(int(draft), 1)
+    raw_rows = max(1, int(max_scratch_bytes) // bytes_per_row)
+    return max(1, raw_rows // draft) * draft
+
+
 def _compact_keys_to_topk(keys: torch.Tensor, topk_indices: torch.Tensor,
                           topk_tokens: int) -> None:
     """Extract top-k request-local indices (-1 padded) from compact packed
     int64 keys [M, compact_w] into `topk_indices` [M, topk_tokens]."""
     compact_w = keys.shape[1]
     k_sel = min(topk_tokens, compact_w)
-    top_keys = torch.topk(keys, k_sel, dim=-1).values
-    idx = torch.where(
-        top_keys != 0,
-        (_COMPACT_IDX_MASK_PY - (top_keys & _COMPACT_IDX_MASK_PY)).to(torch.int32),
-        -1,
-    )
-    topk_indices[:, :k_sel].copy_(idx)
+    if k_sel > 0:
+        top_keys = torch.topk(keys, k_sel, dim=-1).values
+        invalid = top_keys == 0
+        top_keys.bitwise_and_(_COMPACT_IDX_MASK_PY)
+        top_keys.neg_().add_(_COMPACT_IDX_MASK_PY)
+        out = topk_indices[:, :k_sel]
+        out.copy_(top_keys)
+        out.masked_fill_(invalid, -1)
     if k_sel < topk_tokens:
         topk_indices[:, k_sel:topk_tokens].fill_(-1)
 
 
 def _launch_compact_topk(q, k, scale, w, starts, ends, c, table, width, page,
-                         topk_indices, topk_tokens):
+                         topk_indices, topk_tokens,
+                         chunk_rows: int | None = None):
     M = c.shape[0]
     if not M:
         return True
+    draft = q.shape[1]
+    total_batches = q.shape[0]
+    if total_batches * draft != M:
+        raise ValueError(
+            f"Expected q.shape[0] * q.shape[1] ({total_batches * draft}) == M ({M})"
+        )
     compact_w = c.shape[1] * 8 + 1
-    keys = torch.empty((M, compact_w), dtype=torch.int64, device=q.device)
+    if chunk_rows is None:
+        chunk_rows = _compact_chunk_rows(compact_w, topk_tokens, draft)
+    else:
+        if chunk_rows <= 0:
+            raise ValueError(f"chunk_rows must be positive, got {chunk_rows}")
+        chunk_rows = max(1, int(chunk_rows) // draft) * draft
+    chunk_batches = chunk_rows // draft
+    keys_buf = torch.empty(
+        (min(M, chunk_rows), compact_w), dtype=torch.int64, device=q.device
+    )
+    q_u8 = q.view(torch.uint8)
+    k_u8 = k.view(torch.uint8)
     tile = 64
-    _candidate_scores_compact[(M, triton.cdiv(c.shape[1] * 8, tile) + 1)](
-        q.view(torch.uint8), k.view(torch.uint8), scale, w, starts, ends, c, table, keys,
-        width, k.shape[0], q.shape[1], page, *q.stride()[:3], k.stride(0), scale.stride(0),
-        w.stride(0), starts.stride(0), *ends.stride(), *c.stride(), *table.stride(),
-        table.shape[1], c.shape[1], tile, num_warps=4, num_stages=1)
-    _compact_keys_to_topk(keys, topk_indices, topk_tokens)
+    grid_y = triton.cdiv(c.shape[1] * 8, tile) + 1
+    for b0 in range(0, total_batches, chunk_batches):
+        b1 = min(b0 + chunk_batches, total_batches)
+        r0 = b0 * draft
+        r1 = b1 * draft
+        cm = r1 - r0
+        keys = keys_buf[:cm]
+        _candidate_scores_compact[(cm, grid_y)](
+            q_u8[b0:b1], k_u8, scale, w[r0:r1],
+            starts if page else starts[r0:r1], ends[b0:b1],
+            c[r0:r1], table[b0:b1] if page else table, keys,
+            width, k.shape[0], draft, page, *q.stride()[:3], k.stride(0),
+            scale.stride(0), w.stride(0), starts.stride(0), *ends.stride(),
+            *c.stride(), *table.stride(), table.shape[1], c.shape[1], tile,
+            num_warps=4, num_stages=1)
+        _compact_keys_to_topk(keys, topk_indices[r0:r1], topk_tokens)
     return True
 
 
