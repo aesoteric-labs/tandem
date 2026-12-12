@@ -17,6 +17,194 @@ from vllm.triton_utils import tl, triton
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
 
 _W8A16_MAX_GEMV_TOKENS = 32
+_W8A8_MIN_PREFILL_TOKENS = 64
+_MXFP8_PREFILL_INT8_ENV = os.getenv("VLLM_MXFP8_PREFILL_INT8", "auto").lower()
+
+
+def _mxfp8_prefill_int8_enabled(device: torch.device) -> bool:
+    """True when MXFP8 dense/shared prefill should use the W8A8-INT8 Triton
+    kernel (default 'auto': enabled on SM80/SM86 emulation GPUs where INT8 TC
+    is 4x BF16 TC and eliminates temporary [N, K] BF16 dequant buffers)."""
+    env = os.getenv("VLLM_MXFP8_PREFILL_INT8", _MXFP8_PREFILL_INT8_ENV).lower()
+    if env == "0":
+        return False
+    if env == "1":
+        return device.type == "cuda"
+    if device.type != "cuda":
+        return False
+    cap = torch.cuda.get_device_capability(device)
+    return cap in ((8, 0), (8, 6))
+
+
+@triton.jit
+def _quant_act_k32_i8_kernel(
+    x_ptr,
+    q_ptr,
+    s_ptr,
+    K,
+    sxm,
+    sqm,
+    ssm,
+    eps,
+    GROUPS: tl.constexpr,
+):
+    """Per-32 symmetric INT8 activation quantizer for MXFP8 W8A8-INT8 prefill."""
+    row = tl.program_id(0).to(tl.int64)
+    blk = tl.program_id(1)
+    c0 = blk * (GROUPS * 32)
+    h = c0 + tl.arange(0, GROUPS * 32)
+    mk = h < K
+    v = tl.load(x_ptr + row * sxm + h, mask=mk, other=0.0).to(tl.float32)
+    v2 = tl.reshape(v, (GROUPS, 32))
+    amax = tl.maximum(tl.max(tl.abs(v2), axis=1), eps)
+    xs = amax * (1.0 / 127.0)
+    q = tl.minimum(tl.maximum(v2 / xs[:, None], -127.0), 127.0)
+    q_i8 = tl.extra.cuda.libdevice.float2int_rn(
+        tl.reshape(q, (GROUPS * 32,))
+    ).to(tl.int8)
+    tl.store(q_ptr + row * sqm + h, q_i8, mask=mk)
+    g = blk * GROUPS + tl.arange(0, GROUPS)
+    tl.store(s_ptr + row * ssm + g, xs, mask=g < K // 32)
+
+
+@triton.jit
+def _w8a8_i8_linear_prefill_kernel(
+    xq_ptr,
+    xs_ptr,
+    w_ptr,
+    ws_ptr,
+    y_ptr,
+    M,
+    N,
+    K,
+    sxqm,
+    sxsm,
+    swn,
+    swsn,
+    sym,
+    HW_FP8: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """W8A8-INT8 prefill GEMM over native MXFP8 (e4m3fn + per-32 UE8M0) weights.
+
+    Decodes each [BLOCK_N, 32] e4m3fn weight block on the fly to symmetric
+    per-32 INT8 in registers (zero extra VRAM, zero temporary BF16 [N, K]
+    buffer) and runs INT8 Tensor Core MMA (tl.dot(s8, s8, out_dtype=s32)).
+    """
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    m_mask = m < M
+    n_mask = n < N
+    k_offs = tl.arange(0, BLOCK_K)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    num_k = K // BLOCK_K
+    for kb in range(0, num_k):
+        k = kb * BLOCK_K + k_offs
+        xq = tl.load(
+            xq_ptr + m[:, None] * sxqm + k[None, :],
+            mask=m_mask[:, None],
+            other=0,
+        )
+        xsc = tl.load(
+            xs_ptr + m * sxsm + kb,
+            mask=m_mask,
+            other=0.0,
+        )
+        b = tl.load(
+            w_ptr + n[:, None] * swn + k[None, :],
+            mask=n_mask[:, None],
+            other=0,
+        )
+        sc = tl.load(
+            ws_ptr + n * swsn + kb,
+            mask=n_mask,
+            other=127,
+        ).to(tl.int32)
+        if HW_FP8:
+            wq = b.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            exp_scale = tl.exp2((sc - 127).to(tl.float32))
+        else:
+            bi = b.to(tl.int32)
+            h = (((bi & 0x80) << 8) | ((bi & 0x7F) << 7)).to(tl.int16)
+            wq = h.to(tl.float16, bitcast=True).to(tl.float32)
+            exp_scale = tl.exp2((sc - 119).to(tl.float32))
+        amax_w = tl.maximum(tl.max(tl.abs(wq), axis=1), 1e-12)
+        sw_dyn = amax_w * (1.0 / 127.0)
+        w_q = tl.minimum(tl.maximum(wq / sw_dyn[:, None], -127.0), 127.0)
+        w_i8 = tl.extra.cuda.libdevice.float2int_rn(w_q).to(tl.int8)
+        wsc = sw_dyn * exp_scale
+        dot = tl.dot(xq, tl.trans(w_i8), out_dtype=tl.int32).to(tl.float32)
+        acc += dot * (xsc[:, None] * wsc[None, :])
+    tl.store(
+        y_ptr + m[:, None] * sym + n[None, :],
+        acc.to(y_ptr.dtype.element_ty),
+        mask=m_mask[:, None] & n_mask[None, :],
+    )
+
+
+def _w8a8_i8_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    orig_shape = x.shape[:-1]
+    x2 = x.reshape(-1, x.shape[-1])
+    if x2.stride(-1) != 1:
+        x2 = x2.contiguous()
+    M, K = x2.shape
+    N = weight.shape[0]
+    y = torch.empty((M, N), dtype=x.dtype, device=x.device)
+    if M == 0:
+        return y.view(*orig_shape, N)
+    x_i8 = torch.empty((M, K), dtype=torch.int8, device=x.device)
+    x_s = torch.empty((M, K // 32), dtype=torch.float32, device=x.device)
+    groups = 8
+    _quant_act_k32_i8_kernel[(M, triton.cdiv(K, groups * 32))](
+        x2,
+        x_i8,
+        x_s,
+        K,
+        x2.stride(0),
+        x_i8.stride(0),
+        x_s.stride(0),
+        1e-10,
+        GROUPS=groups,
+        num_warps=4,
+    )
+    block_m = 64 if M < 128 else 128
+    block_n = 64
+    num_warps = 4 if block_m == 64 else 8
+    _w8a8_i8_linear_prefill_kernel[
+        (triton.cdiv(M, block_m), triton.cdiv(N, block_n))
+    ](
+        x_i8,
+        x_s,
+        weight.view(torch.uint8),
+        scale,
+        y,
+        M,
+        N,
+        K,
+        x_i8.stride(0),
+        x_s.stride(0),
+        weight.stride(0),
+        scale.stride(0),
+        y.stride(0),
+        HW_FP8=current_platform.has_device_capability(89),
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=32,
+        num_warps=num_warps,
+        num_stages=3,
+    )
+    if bias is not None:
+        y = y + bias.to(y.dtype)
+    return y.view(*orig_shape, N)
 
 
 @triton.jit
@@ -217,11 +405,16 @@ class EmulationMxfp8LinearKernel(Mxfp8LinearKernel):
                 f"Ensure process_weights_after_loading was called."
             )
 
-        if (
-            getattr(layer, "_w8a16_linear", False)
-            and x.numel() // max(x.shape[-1], 1) <= _W8A16_MAX_GEMV_TOKENS
-        ):
+        M = x.numel() // max(x.shape[-1], 1)
+        if getattr(layer, "_w8a16_linear", False) and M <= _W8A16_MAX_GEMV_TOKENS:
             return _w8a16_linear(x, weight, weight_scale, bias)
+        if (
+            M >= _W8A8_MIN_PREFILL_TOKENS
+            and _mxfp8_prefill_int8_enabled(x.device)
+            and weight.dtype == torch.float8_e4m3fn
+            and weight.shape[1] % MXFP8_BLOCK_SIZE == 0
+        ):
+            return _w8a8_i8_linear(x, weight, weight_scale, bias)
 
         # Prefill / large batch: dequant once per call and run cuBLAS linear.
         weight_bf16 = dequant_mxfp8_to_bf16(weight, weight_scale).to(x.dtype)

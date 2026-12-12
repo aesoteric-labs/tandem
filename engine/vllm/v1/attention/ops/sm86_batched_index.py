@@ -36,8 +36,17 @@ def batched_scores(Q, K, S, W, KS, KE, OUT, M, N,
     tl.store(OUT + rows[:, None] * N + cols[None, :], scores,
              (rows[:, None] < M) & (cols[None, :] < N))
 
-def launch(q, k, scale, weights, starts, ends, tile_rows=2):
+def select_tile_rows(rows: int, cols: int) -> int:
+    """Adaptive query-row tile size: 4 rows (8 warps, 0 register spills on
+    SM86) halves K-tile loads on large prefills; keep 2 rows (4 warps) on
+    smaller shapes to preserve SM occupancy."""
+    return 4 if (rows >= 256 and cols >= 8192) else 2
+
+
+def launch(q, k, scale, weights, starts, ends, tile_rows=None):
     rows, cols = q.shape[0], k.shape[0]
+    if tile_rows is None:
+        tile_rows = select_tile_rows(rows, cols)
     out = torch.empty((rows, cols), dtype=torch.float32, device=q.device)
     batched_scores[(triton.cdiv(rows, tile_rows), triton.cdiv(cols, 64))](
         q.view(torch.uint8), k.view(torch.uint8), scale, weights, starts, ends, out,

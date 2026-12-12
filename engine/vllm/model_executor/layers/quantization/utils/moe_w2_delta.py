@@ -2313,10 +2313,16 @@ class DeltaTier:
             return
         rm = getattr(self._store, "_rowmaps", None)
         rm = rm.get(li) if rm else None
+        h_own_next = None
+        if self._tag == "base":
+            from vllm.model_executor.layers.quantization.utils import moe_w2_cpu
+            h_own_next = moe_w2_cpu.helper_prefill_own_host(li)
         main = torch.cuda.current_stream(self.dev)
         with self._lock:
             miss = (self._mirror[li] < 0).nonzero().flatten().tolist()
-            cand = [(li, e) for e in miss if rm is None or rm[e] >= 0]
+            cand = [(li, e) for e in miss
+                    if (rm is None or rm[e] >= 0)
+                    and (h_own_next is None or int(h_own_next[e]) == 0)]
             if not cand:
                 return
             self._in_pf = True

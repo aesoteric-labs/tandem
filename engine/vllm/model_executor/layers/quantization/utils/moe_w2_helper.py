@@ -23,8 +23,10 @@ CPU engine (and its DIRECT link share). Vector-code planes (VLLM_MOE_W2_VQ)
 decode on the helper with moe_w2_vq.
 """
 
+import contextlib
 import ctypes
 import os
+import threading
 
 import torch
 import triton
@@ -62,6 +64,67 @@ def dynamic() -> bool:
     exclusive with it (moe_w2_cpu._DynHelper swaps by decayed counts of the
     routes the main GPU missed)."""
     return os.getenv("VLLM_MOE_W2_HELPER_SPLIT", "") == "dyn"
+
+
+def prefill_enabled() -> bool:
+    """VLLM_MOE_W2_HELPER_PREFILL: offload helper-resident experts during
+    prefill onto the helper GPU (GPU 0) in parallel with main GPU H2D + MoE
+    GEMMs. Default 'auto' enables when helper GPU is armed; '0' disables."""
+    v = os.getenv("VLLM_MOE_W2_HELPER_PREFILL", "auto").strip().lower()
+    return v not in ("0", "")
+
+
+def partition_prefill_routes(
+    h_own: torch.Tensor,
+    h_fb: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    n_experts: int,
+    ep_map: torch.Tensor | None = None,
+    fslot_row: torch.Tensor | None = None,
+):
+    """Partition one rank's prefill routes into exact disjoint complements:
+    main GPU routes vs helper GPU routes.
+
+    Under EP (`ep_map` provided), only local experts (`ep_map[e] >= 0`) belong
+    to this rank; foreign experts get weight 0 on BOTH main and helper.
+    When opportunistic FP4 (`fslot_row` provided) is active, FP4-resident
+    experts (`fslot_row[e] >= 0`) stay on the main GPU so FP4 precision is
+    preserved.
+
+    Returns (main_w, main_ids, main_emap, helper_w, helper_ids, helper_mask_e):
+      - `main_w`, `main_ids`, `main_emap`: main GPU routing (helper & foreign
+        experts mapped to -1 in `main_emap` and zeroed in `main_w`).
+      - `helper_w`, `helper_ids`: helper GPU routing (non-helper routes zeroed
+        and pointed at sentinel `n_experts`).
+      - `helper_mask_e`: `[n_experts]` bool mask of experts handled by helper
+        (used to skip them in `btier.ensure_resident`).
+    """
+    dev = topk_ids.device
+    ar = torch.arange(n_experts, dtype=torch.int32, device=dev)
+    helper_e = h_own != 0
+    if ep_map is not None:
+        local_e = ep_map >= 0
+        helper_e = helper_e & local_e
+        base_emap = ep_map
+    else:
+        local_e = torch.ones(n_experts, dtype=torch.bool, device=dev)
+        base_emap = ar
+    if fslot_row is not None:
+        helper_e = helper_e & (fslot_row < 0)
+    main_emap = torch.where(helper_e, torch.full_like(base_emap, -1), base_emap)
+    in_range = (topk_ids >= 0) & (topk_ids < n_experts)
+    safe_ids = topk_ids.clamp(0, n_experts - 1).long()
+    is_local = in_range & local_e[safe_ids]
+    is_helper = is_local & helper_e[safe_ids]
+    is_main = is_local & ~is_helper
+    zeros_w = torch.zeros_like(topk_weights)
+    main_w = torch.where(is_main, topk_weights, zeros_w)
+    main_ids = torch.where(is_main, topk_ids, h_fb.to(topk_ids.dtype))
+    helper_w = torch.where(is_helper, topk_weights, zeros_w)
+    sentinel = torch.full_like(topk_ids, n_experts)
+    helper_ids = torch.where(is_helper, topk_ids, sentinel)
+    return main_w, main_ids, main_emap, helper_w, helper_ids, helper_e
 
 
 def remap(own: torch.Tensor, fb: torch.Tensor, topk_weights: torch.Tensor,
@@ -218,6 +281,16 @@ class Helper:
                 ns[n] = 0
                 self.noslots.append(ns.to(self.dev))
             self.fill_stream = torch.cuda.Stream(device=self.dev)
+            self.prefill_stream = torch.cuda.Stream(device=self.dev)
+            self._dyn_lock = threading.Lock()
+            self._prefill_inflight = 0
+            self._pf_last_ev = None
+            self._pf_emaps: dict[int, torch.Tensor] = {}
+            self.pf_fns = {}
+            self.pf_vqs_meta = {}
+            self.vq_tab_i8 = None
+            self.vq_i8_cs = 1.0
+            self._prefill_ok = False
             self.native = False
             if vq is not None:
                 from vllm.model_executor.layers.quantization.utils import (
@@ -240,6 +313,8 @@ class Helper:
                         f(d, self.vq_tab_launch, n_rows, pairs, stream))
                 self.native = True
                 self.kind = f"VQ {dot}, parity {max(worst.values()):.1e}"
+                if prefill_enabled():
+                    self._arm_prefill_vq(H, I, P, dot, moe_w2_cubit, moe_w2_vq)
             else:
                 self.fns = moe_w2_triton.make_launchers(
                     (H, I), fp8=(moe_w2_triton.dot_mode() == "fp8"))
@@ -253,6 +328,12 @@ class Helper:
                         (H, I), fallback=self.fns))
                     self.native = True
                     self.kind = "mma.sync"
+            if vq is None and prefill_enabled():
+                for K in (H, I):
+                    if ("w2mc4", K) in self.fns:
+                        self.pf_fns[("w2mc4", K)] = self.fns[("w2mc4", K)]
+                self._prefill_ok = (("w2mc4", H) in self.pf_fns
+                                    and ("w2mc4", I) in self.pf_fns)
             self.xd = torch.zeros((tcap, H), dtype=torch.bfloat16,
                                   device=self.dev)
             self.ids = torch.zeros(tcap * kcap, dtype=torch.int32,
@@ -289,14 +370,92 @@ class Helper:
             while self.buckets[j] < t:
                 j += 1
             self.bucket_of[t] = j
-        logger.info("moe_w2 helper GPU %s armed (%s decode): %d layers, "
+        logger.info("moe_w2 helper GPU %s armed (%s decode%s): %d layers, "
                     "%d experts (%.1f GiB of rows%s), %d graphs (buckets %s)",
-                    self.dev, self.kind, len(self.planes), self._held(),
+                    self.dev, self.kind,
+                    (", prefill "
+                     + ("wvqs_i8" if self.pf_vqs_meta.get("i8")
+                        else "wvqs" if self.pf_vqs_meta else "w2mc4"))
+                    if self._prefill_ok else "",
+                    len(self.planes), self._held(),
                     self._held() * slot_bytes / 2**30,
                     "" if sets is None else (
                         f", dynamic pool of {pool_rows}" if pool_rows
                         else ", fixed warm set"),
                     len(self.graphs), self.buckets)
+
+    def _arm_prefill_vq(self, H: int, I: int, P: int, dot: str, cb,
+                        moe_w2_vq) -> None:
+        """Compile VQ prefill kernels (wvqs_i8 on f16-dot GPUs, wvqs on e4m3
+        GPUs, plus vqmc8 fallback) in the helper GPU's CUDA context."""
+        try:
+            vks = [k for k in (H, I) if k % 256 == 0]
+            if len(vks) < 2:
+                return
+            sa64 = cb._G1 % 64 == 0 and cb._G2 % 64 == 0
+            vq_i8_env = os.getenv("VLLM_MOE_W2_VQ_INT8", "auto").lower()
+            force_smem_f16 = os.getenv("VLLM_MOE_W2_VQ_SMEM_F16", "0") == "1"
+            use_i8 = (vq_i8_env == "1") or (
+                vq_i8_env == "auto" and dot == "f16" and not force_smem_f16)
+            pf_vfns = {}
+            pcfg = tuple(int(x) for x in os.getenv(
+                "VLLM_MOE_W2_VQ_PREFILL_CFG", "4,2,1,4").split(","))
+            pf_vfns.update(moe_w2_vq.make_launchers(
+                vks, P, cfg=pcfg, tiers=("vqmc8",), dot=dot))
+            if cb._VQ_PREFILL_MB == 32 and cb._VQ_SMEM:
+                if use_i8:
+                    self.vq_tab_i8, self.vq_i8_cs = moe_w2_vq.table_i8(
+                        self.vq_tab)
+                    sfns = moe_w2_vq.make_launchers_smem_i8(
+                        vks, P, sa64=sa64)
+                else:
+                    sfns = moe_w2_vq.make_launchers_smem(
+                        vks, P, sa64=sa64, f16=(dot == "f16"))
+                pf_vfns.update(sfns)
+                f0 = next(iter(sfns.values()), None)
+                if f0 is not None:
+                    self.pf_vqs_meta.update(
+                        rows=f0.rows, mt=f0.mt, i8=getattr(f0, "i8", False))
+            moe_w2_vq.self_test(pf_vfns, P)
+            for (tier, K), fn in pf_vfns.items():
+                key = "w2vqs" if tier == "vqs" else "w2mc4"
+                if getattr(fn, "i8", False):
+                    self.pf_fns[(key, K)] = (
+                        lambda d, n_rows, pairs, stream, f=fn:
+                        f(d, self.vq_tab_i8, n_rows, pairs, stream,
+                          cs=self.vq_i8_cs))
+                elif getattr(fn, "f16_tab", False):
+                    self.pf_fns[(key, K)] = (
+                        lambda d, n_rows, pairs, stream, f=fn:
+                        f(d, self.vq_tab_launch, n_rows, pairs, stream))
+                else:
+                    self.pf_fns[(key, K)] = (
+                        lambda d, n_rows, pairs, stream, f=fn:
+                        f(d, self.vq_tab, n_rows, pairs, stream))
+            self._prefill_ok = (("w2mc4", H) in self.pf_fns
+                                and ("w2mc4", I) in self.pf_fns)
+        except Exception as e:  # noqa: BLE001 - decode helper stays armed
+            logger.warning("moe_w2 helper GPU prefill kernels disabled: %s", e)
+            self._prefill_ok = False
+
+    def prefill_ready(self) -> bool:
+        return bool(self._prefill_ok)
+
+    def prefill_in_flight(self) -> bool:
+        with self._dyn_lock:
+            return self._prefill_inflight > 0
+
+    @contextlib.contextmanager
+    def prefill_scope(self):
+        """Hold a prefill scope so _DynHelper does not mutate pool rows or
+        g_own across slices of a prefill layer."""
+        with self._dyn_lock:
+            self._prefill_inflight += 1
+        try:
+            yield
+        finally:
+            with self._dyn_lock:
+                self._prefill_inflight -= 1
 
     def _held(self) -> int:
         return len(self.row_of) if self.pool_rows else sum(self.nrows)
@@ -304,6 +463,9 @@ class Helper:
     def load_row(self, row: int, src: torch.Tensor) -> None:
         """Copy one host row into a pool row nothing maps (dynamic mode)."""
         with torch.cuda.device(self.dev), torch.cuda.stream(self.fill_stream):
+            ev = getattr(self, "_pf_last_ev", None)
+            if ev is not None:
+                self.fill_stream.wait_event(ev)
             self.pool[row].copy_(src, non_blocking=True)
 
     def sync_loads(self) -> None:
@@ -322,6 +484,9 @@ class Helper:
         for i, e, row in items:
             self.row_of[(i, e)] = row
         with torch.cuda.device(self.dev), torch.cuda.stream(self.fill_stream):
+            ev = getattr(self, "_pf_last_ev", None)
+            if ev is not None:
+                self.fill_stream.wait_event(ev)
             for i, e, row in items:
                 self.hmap[i][e:e + 1].fill_(row)
         self.fill_stream.synchronize()
@@ -338,10 +503,199 @@ class Helper:
             return []
         rows = [self.row_of.pop((i, e)) for i, e in items]
         with torch.cuda.device(self.dev), torch.cuda.stream(self.fill_stream):
+            ev = getattr(self, "_pf_last_ev", None)
+            if ev is not None:
+                self.fill_stream.wait_event(ev)
             for i, e in items:
                 self.hmap[i][e:e + 1].fill_(self.pool_rows)
         self.fill_stream.synchronize()
         return rows
+
+    def prefill_launch(self, layer_idx: int, x: torch.Tensor,
+                       topk_weights: torch.Tensor, topk_ids: torch.Tensor,
+                       mblock: int):
+        """Asynchronously compute helper-resident prefill routes on `self.dev`
+        using the dedicated `self.prefill_stream` (overlapped with main GPU
+        H2D + MoE GEMMs). Caller must pair with `prefill_join(handle)`."""
+        from vllm.utils import torch_utils
+        src_dev = x.device
+        src_stream = torch.cuda.current_stream(src_dev)
+        src_ev = torch.cuda.Event()
+        src_ev.record(src_stream)
+        tls = torch_utils._current_stream_tls
+        prev_stream = getattr(tls, "value", None)
+        with self._dyn_lock:
+            self._prefill_inflight += 1
+        try:
+            with torch.cuda.device(self.dev), torch.cuda.stream(
+                    self.prefill_stream):
+                self.prefill_stream.wait_event(src_ev)
+                x_d = x.to(self.dev, non_blocking=True)
+                w_d = topk_weights.to(self.dev, non_blocking=True)
+                ids_d = topk_ids.to(self.dev, non_blocking=True)
+                E = self.E
+                nl = self.nrows[layer_idx]
+                hm = self.hmap[layer_idx]
+                in_range = (ids_d >= 0) & (ids_d < E)
+                safe_ids = torch.where(in_range, ids_d, E)
+                loc = hm[safe_ids.long()]
+                on = in_range & (loc < nl) & (w_d != 0)
+                w_use = torch.where(on, w_d, torch.zeros_like(w_d))
+                if self.pool_rows:
+                    ids_use = torch.where(on, safe_ids, E)
+                    y_d = self._forward_prefill(
+                        x_d, w_use, ids_use, self.planes[layer_idx], E,
+                        self.noslots[layer_idx], mblock, rowmap=hm, nrow=nl)
+                else:
+                    ids_use = torch.where(on, loc, nl)
+                    y_d = self._forward_prefill(
+                        x_d, w_use, ids_use, self.planes[layer_idx], nl,
+                        self.noslots[layer_idx], mblock)
+                done_ev = torch.cuda.Event()
+                done_ev.record(self.prefill_stream)
+                with self._dyn_lock:
+                    self._pf_last_ev = done_ev
+        except Exception:
+            with self._dyn_lock:
+                self._prefill_inflight -= 1
+            raise
+        finally:
+            tls.value = prev_stream
+        return {
+            "y_d": y_d,
+            "done_ev": done_ev,
+            "src_dev": src_dev,
+            "keep": (x, topk_weights, topk_ids),
+        }
+
+    def prefill_join(self, handle: dict,
+                     out: torch.Tensor | None = None) -> torch.Tensor:
+        """Wait (GPU-side) for `prefill_launch` to finish, copy its partial
+        output back to the caller's device, and optionally accumulate in-place
+        into `out`."""
+        try:
+            src_dev = handle["src_dev"]
+            src_stream = torch.cuda.current_stream(src_dev)
+            src_stream.wait_event(handle["done_ev"])
+            y_src = handle["y_d"].to(src_dev, non_blocking=True)
+            if out is not None:
+                out.add_(y_src)
+                return out
+            return y_src
+        finally:
+            with self._dyn_lock:
+                self._prefill_inflight -= 1
+
+    def _pf_emap(self, n_valid: int) -> torch.Tensor:
+        emap = self._pf_emaps.get(n_valid)
+        if emap is None:
+            emap = torch.arange(n_valid + 1, dtype=torch.int32,
+                                device=self.dev)
+            emap[n_valid] = -1
+            self._pf_emaps[n_valid] = emap
+        return emap
+
+    def _forward_prefill(self, x, w, ids, rows, E, noslot, mblock: int,
+                         rowmap=None, nrow=None):
+        """Prefill moe_w2 on the helper GPU over slot-layout rows; routes with
+        ids == E (non-helper routes) are dropped via expert_map so only
+        helper-owned pairs are aligned, quantized, and computed."""
+        from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+            moe_align_block_size)
+        cb, H, I = self.cubit, self.H, self.I
+        T = x.shape[0]
+        top_k = ids.shape[1]
+        dev = x.device
+        emap = self._pf_emap(E)
+        sorted_ids, expert_blocks, num_post = moe_align_block_size(
+            ids, mblock, E + 1, expert_map=emap, ignore_invalid_experts=True)
+        slots = sorted_ids.numel()
+        pairs = slots // mblock
+        can_vqs = (
+            bool(self.pf_vqs_meta)
+            and mblock == cb._VQ_PREFILL_MB
+            and ("w2vqs", H) in self.pf_fns and ("w2vqs", I) in self.pf_fns
+            and (2 * I) % self.pf_vqs_meta["rows"] == 0
+            and H % self.pf_vqs_meta["rows"] == 0
+            and self.pf_vqs_meta["mt"] % mblock == 0
+        )
+        use_i8 = can_vqs and self.pf_vqs_meta.get("i8", False)
+        xq = torch.zeros((T + 1, H), dtype=torch.float8_e4m3fn, device=dev)
+        xs = torch.zeros((T + 1, H // 32), dtype=torch.float32, device=dev)
+        if use_i8:
+            cb._quant_a32_i8(x, xq[:T], xs[:T], cb._G1)
+        else:
+            cb._quant_a32(x, xq[:T], xs[:T], cb._G1)
+        valid = sorted_ids < T * top_k
+        r = torch.where(valid, sorted_ids // top_k,
+                        torch.full_like(sorted_ids, T))
+        a1 = torch.empty((slots, H), dtype=torch.float8_e4m3fn, device=dev)
+        as1 = torch.empty((slots, H // 32), dtype=torch.float32, device=dev)
+        torch.index_select(xq.view(torch.uint8), 0, r,
+                           out=a1.view(torch.uint8))
+        torch.index_select(xs, 0, r, out=as1)
+        c13 = torch.empty((slots, 2 * I), dtype=torch.bfloat16, device=dev)
+        a2 = torch.empty((slots, I), dtype=torch.float8_e4m3fn, device=dev)
+        as2 = torch.empty((slots, I // 32), dtype=torch.float32, device=dev)
+        c2 = torch.empty((slots, H), dtype=torch.bfloat16, device=dev)
+        d = torch.empty((4, max(pairs, 1), 6), dtype=torch.int64, device=dev)
+        b = rows.data_ptr()
+        sb = self.slot_bytes
+        o = self.offs
+        n_rows = E + 1
+        eb_desc = expert_blocks
+        if rowmap is not None:
+            eb_desc = rowmap[expert_blocks.clamp(0, E).long()]
+            n_rows = nrow + 1
+        if pairs > 0:
+            cb._desc_build_kernel[(triton.cdiv(pairs, 256),)](
+                eb_desc, num_post, noslot, d,
+                a1.data_ptr(), as1.data_ptr(), c13.data_ptr(),
+                a2.data_ptr(), as2.data_ptr(), c2.data_ptr(),
+                b + o[0], b + o[1], b + o[2], b + o[3], a1.data_ptr(),
+                sb, sb, sb, sb, 0, 0,
+                H, (H // 32) * 4, 4 * I, I, (I // 32) * 4, 2 * H,
+                n_rows, pairs, d.shape[1] * 6, mblock, BLOCK=256)
+            tier = "w2mc4"
+            if can_vqs:
+                cb._vqs_merge(d[0:2], expert_blocks, valid, pairs, mblock,
+                              self.pf_vqs_meta["mt"] // mblock)
+                tier = "w2vqs"
+            self.pf_fns[(tier, H)](d[0], 2 * I, pairs, None)
+            if (cb._SILU_QUANT
+                    and (use_i8 or cb._triton_e4m3(dev.index)
+                         or a2.dtype == torch.float8_e4m3fn)
+                    and self.limit is not None
+                    and cb._SWIGLU_CLAMP_FP32 and cb._G2 == 32
+                    and I % 32 == 0):
+                cb._silu_clamp_quant(c13, a2, as2, self.limit,
+                                     num_post=num_post, int8=use_i8)
+            else:
+                act = torch.empty((slots, I), dtype=torch.bfloat16, device=dev)
+                if self.limit is None:
+                    torch.ops._C.silu_and_mul(act, c13)
+                elif cb._SWIGLU_CLAMP_FP32:
+                    cb._silu_and_mul_clamp_fp32(act, c13, self.limit)
+                else:
+                    torch.ops._C.silu_and_mul_with_clamp(act, c13, self.limit,
+                                                         1.0, 0.0)
+                if use_i8:
+                    cb._quant_a32_i8(act, a2, as2, cb._G2)
+                else:
+                    cb._quant_a32(act, a2, as2, cb._G2)
+            self.pf_fns[(tier, I)](d[1], H, pairs, None)
+        w_live = torch.where(ids != E, w, torch.zeros_like(w))
+        n_routes = T * top_k
+        inv = torch.empty(n_routes, dtype=torch.int32, device=dev)
+        if slots > 0:
+            cb._invert_sorted_ids_kernel[(triton.cdiv(slots, 256),)](
+                sorted_ids, inv, slots, n_routes, BLOCK=256)
+        out = torch.empty((T, H), dtype=x.dtype, device=dev)
+        cb._deterministic_unpermute_kernel[(T, triton.cdiv(H, 256))](
+            c2, w_live, inv, inv, out, H, c2.stride(0),
+            w_live.stride(0), w_live.stride(1), out.stride(0),
+            TOP_K=top_k, HAS_ROW_MASK=False, BLOCK_H=256)
+        return out
 
     def _body(self, i: int, T: int) -> None:
         S, kc, E = self.S, self.kcap, self.E
